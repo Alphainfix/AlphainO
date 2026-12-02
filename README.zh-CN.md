@@ -178,7 +178,7 @@ AlphainO 是自由软件，和它共用代码的 AlphainZ、Beaver 一样，使�
 
 - [AlphainZ](https://github.com/Alphainfix/AlphainZ)：模型层、对话界面和模型设置。
 - [Beaver](https://github.com/jlegewie/beaver-zotero)，Joscha Legewie：AlphainZ 所基于的插件。
-- Orbit Comments：评论功能，包括锚点、日志、界面和样式（MIT 许可，版权声明保留在 `plugin/src/comments/anchor.ts`，也在发布的 `main.js` 和 `styles.css` 里）。
+- Orbit Comments：评论功能，包括锚点、日志、界面和样式（MIT 许可，版权声明保留在 `plugin/src/comments/anchor.ts`，也在发布的 `styles.css` 里）。
 - [Obsidian skills](https://github.com/obsidianmd/obsidian-skills)，Steph Ango：`plugin/skills/` 里的 Markdown、Bases 和 Canvas 技能（MIT 许可，许可证保留在那个文件夹里）。
 
 对比表来源：[Copilot](https://github.com/logancyang/obsidian-copilot)、[Claudian](https://github.com/YishenTu/claudian)、[Smart Connections](https://github.com/brianpetro/obsidian-smart-connections) 和 [smartconnections.app](https://smartconnections.app)、[YOLO](https://github.com/Lapis0x0/obsidian-yolo)；下载量来自 Obsidian 的 [community-plugin-stats.json](https://github.com/obsidianmd/obsidian-releases)。

@@ -250,7 +250,7 @@ AlphainZ and Beaver, whose code it shares.
 - [AlphainZ](https://github.com/Alphainfix/AlphainZ): the model layer, the chat and the model settings.
 - [Beaver](https://github.com/jlegewie/beaver-zotero), by Joscha Legewie: the plugin AlphainZ is based on.
 - Orbit Comments: the comments feature, its anchors, journal, interface and styles (MIT; its notice is kept in
-  `plugin/src/comments/anchor.ts` and in the released `main.js` and `styles.css`).
+  `plugin/src/comments/anchor.ts` and in the released `styles.css`).
 - [Obsidian skills](https://github.com/obsidianmd/obsidian-skills), by Steph Ango: the Markdown, Bases and Canvas
   skills in `plugin/skills/` (MIT; their licence is kept there).
 
