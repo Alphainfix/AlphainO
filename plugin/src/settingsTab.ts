@@ -11,6 +11,7 @@
  * follow in Obsidian's settings rows: the Zotero library, Claude (MCP) and
  * storage.
  */
+import { MARGIN_WIDTH } from './comments/ui/types';
 import React from 'react';
 import { withoutTitleTooltips } from './view/noTitles';
 import { createRoot, type Root } from 'react-dom/client';
@@ -74,9 +75,48 @@ export class AlphainOSettingTab extends PluginSettingTab {
         this.sectionsCleanup?.();
         this.sectionsCleanup = null;
         el.empty();
+        this.comments(el);
         this.zotero(el);
         this.sectionsCleanup = renderMcpSettings(el, this.plugin, () => this.renderSections());
         this.storage(el);
+    }
+
+    /**
+     * Orbit Comments' settings. In-note comments are a switch, off by default (the owner, 11-30); its three
+     * settings (folding, width, resolved threads) show only while it is on.
+     */
+    private comments(containerEl: HTMLElement): void {
+        const ui = this.plugin.commentsUI;
+        const settings = ui.settings;
+        new Setting(containerEl).setName(t('Comments')).setHeading();
+        new Setting(containerEl)
+            .setName(t('Comments in the note'))
+            .setDesc(t('Show comments beside the text, as sticky notes in the margin, in Live Preview, Source mode and Reading view, with a Comment button beside selected text. When off, comments are written and read in the sidebar list, and a click on commented text shows its thread there.'))
+            .addToggle((toggle) =>
+                toggle.setValue(settings.margin).onChange((value) => {
+                    ui.updateSettings({ margin: value });
+                    this.renderSections();
+                }),
+            );
+        if (!settings.margin) return;
+        new Setting(containerEl)
+            .setName(t('Fold comments when not in use'))
+            .setDesc(t('Comments shrink to small markers at the right edge, so the text stays centered. They open when the pointer nears the right edge, the cursor enters commented text or you start a comment.'))
+            .addToggle((toggle) => toggle.setValue(settings.marginAutoFold).onChange((value) => ui.updateSettings({ marginAutoFold: value })));
+        new Setting(containerEl)
+            .setName(t('Margin width'))
+            .setDesc(t('Width of the comment margin in pixels, from {min} to {max}. A narrower pane moves the text aside or shows small markers instead.', { min: MARGIN_WIDTH.min, max: MARGIN_WIDTH.max }))
+            .addSlider((slider) =>
+                slider
+                    .setLimits(MARGIN_WIDTH.min, MARGIN_WIDTH.max, MARGIN_WIDTH.step)
+                    .setValue(settings.marginWidth)
+                    .setDynamicTooltip()
+                    .onChange((value) => ui.updateSettings({ marginWidth: value })),
+            );
+        new Setting(containerEl)
+            .setName(t('Show resolved threads'))
+            .setDesc(t('Keep resolved threads as notes in the margin. The comments list in the sidebar shows them either way.'))
+            .addToggle((toggle) => toggle.setValue(settings.showResolved).onChange((value) => ui.updateSettings({ showResolved: value })));
     }
 
     private zotero(containerEl: HTMLElement): void {
@@ -118,15 +158,17 @@ export class AlphainOSettingTab extends PluginSettingTab {
                 try {
                     const tools = await client.listTools();
                     check.setDesc(t('Connected: AlphainZ offers {count} tools.', { count: tools.length }));
+                    // It answers: the next question asks it again rather than going by a failure remembered from before.
+                    if (tools.some((tool) => tool.annotations?.readOnlyHint === true)) this.plugin.markZoteroSeen();
+                    this.plugin.zotero?.refresh();
                 } catch (error) {
                     const kind = error instanceof AlphainZError ? error.kind : 'failed';
-                    check.setDesc(
-                        kind === 'unavailable'
-                            ? t('Not reachable: Zotero is not running, or “Enable MCP Server” is off in AlphainZ’s settings.')
-                            : kind === 'timeout'
-                                ? t('Zotero did not answer in time.')
-                                : t('The check failed: {reason}', { reason: String((error as Error)?.message ?? error) }),
-                    );
+                    const said: Record<string, string> = {
+                        unavailable: t('Not reachable: Zotero is not running, or “Enable MCP Server” is off in AlphainZ’s settings.'),
+                        'not-alphainz': t('Not reachable: another program answers on port {port}, not AlphainZ in Zotero.', { port: client.port }),
+                        timeout: t('Zotero did not answer in time.'),
+                    };
+                    check.setDesc(said[kind] ?? t('The check failed: {reason}', { reason: String((error as Error)?.message ?? error) }));
                 } finally {
                     button.setDisabled(false);
                 }

@@ -1,6 +1,6 @@
 import { ToolCallStatus } from './atoms';
 import { ToolCallPart } from '../agents/types';
-import { parseArgs, toolBaseLabel } from './toolCallRequest';
+import { OBSIDIAN_TOOL_PREFIX, parseArgs, toolBaseLabel } from './toolCallRequest';
 import { isItemRow, type ToolResultView } from './toolResultViews';
 import { msg, t, tn } from '../i18n/translate';
 
@@ -436,6 +436,87 @@ export function getToolCallLabel(
     return detail ? t('{label} ({detail})', { label: main, detail }) : main;
 }
 
+/** A `note_id` or `[[link]]` without the brackets and the alias. */
+function obsidianNoteTarget(value: unknown): string {
+    return typeof value === 'string' ? value.trim().replace(/^\[\[|\]\]$/g, '').split('|')[0] : '';
+}
+
+/** An Obsidian note's name from a `note_id` or `[[link]]`: its last segment, without `.md` or a heading. */
+function obsidianNoteName(value: unknown): string {
+    const path = obsidianNoteTarget(value).split('#')[0];
+    return path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/i, '').trim();
+}
+
+/** The heading a `[[Note#Heading]]` link points at, or ''. */
+function obsidianNoteHeading(value: unknown): string {
+    const target = obsidianNoteTarget(value);
+    const at = target.indexOf('#');
+    return at >= 0 ? target.slice(at + 1).trim() : '';
+}
+
+/** A line number as the model sent it (a number, or digits in a string), or ''. */
+function lineNumber(value: unknown): string {
+    const number = typeof value === 'number' ? value : typeof value === 'string' && /^\s*\d+\s*$/.test(value) ? Number(value) : NaN;
+    return Number.isInteger(number) && number > 0 ? String(number) : '';
+}
+
+/**
+ * The label of a call on the user's Obsidian notes (AlphainO's tools, under
+ * `obsidian_`): what it searched for, or which note, as AlphainO labels them.
+ */
+function obsidianToolLabel(baseLabel: string, tool: string, args: Record<string, unknown>): string {
+    const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
+    const quoted = (value: unknown, max = 40) => {
+        const typed = text(value);
+        return typed ? withQuote(baseLabel, truncate(typed, max)) : baseLabel;
+    };
+    const named = (value: unknown, locator = '') => {
+        const name = obsidianNoteName(value);
+        return name ? withNameAndLocator(baseLabel, name, locator) : baseLabel;
+    };
+    switch (tool) {
+        case 'search_vault_fulltext':
+            return quoted(args.query, 48);
+        case 'find_comments':
+            return quoted(args.text_contains, 48);
+        case 'note_search_by_topic':
+            return quoted(args.topic_query);
+        case 'note_search_by_metadata':
+            return quoted([args.title_query, args.tag, args.property, args.folder].map(text).filter(Boolean).join(' \u00b7 '));
+        case 'search_in_note': {
+            const name = obsidianNoteName(args.note_id);
+            const query = text(args.query);
+            if (query && name) return withDetail(baseLabel, t('"{query}" in {name}', { query: truncate(query, 32), name }));
+            return quoted(query);
+        }
+        case 'read_note': {
+            // With a line given, AlphainO reads by lines and leaves the heading
+            // aside; without one, it reads the heading's section.
+            const start = lineNumber(args.start_line);
+            const end = lineNumber(args.end_line);
+            const lines = end
+                ? t('lines {lines}', { lines: `${start || '1'}\u2013${end}` })
+                : start
+                    ? t('from line {line}', { line: start })
+                    : '';
+            const heading = text(args.heading) || obsidianNoteHeading(args.note_id);
+            return named(args.note_id, lines || (heading ? `#${heading}` : ''));
+        }
+        case 'get_note_metadata': {
+            const ids = Array.isArray(args.note_ids) ? args.note_ids : [args.note_id];
+            const label = named(ids[0]);
+            return ids.length > 1 && label !== baseLabel ? `${label} +${ids.length - 1}` : label;
+        }
+        case 'get_note_links':
+        case 'get_comments':
+            return named(args.note_id);
+        case 'list_notes':
+            return quoted(text(args.folder) || text(args.tag));
+        default:
+            return baseLabel;
+    }
+}
+
 /**
  * Build the inline part of the label (base + arg-derived qualifier + headline
  * name + locator), without the view-derived count suffix. Pure: any Zotero
@@ -464,6 +545,10 @@ function computeMainLabel(
     const resolvedName = getViewDisplayName(view, toolName) ?? opts?.enrich?.itemDisplayName ?? null;
     // Actual locator from the completed view (overrides the requested range).
     const viewLocator = getViewLocationLabel(view, toolName);
+
+    if (toolName.startsWith(OBSIDIAN_TOOL_PREFIX)) {
+        return obsidianToolLabel(baseLabel, toolName.slice(OBSIDIAN_TOOL_PREFIX.length), args);
+    }
 
     switch (toolName) {
         // === Fulltext search tools ===

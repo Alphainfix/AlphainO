@@ -91,6 +91,32 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "{label} · {seconds} 秒",
 
   // packages/agent-core/src/run-state/toolCallRequest.ts
+  "Searching Obsidian notes":
+    "正在搜索 Obsidian 笔记",
+  "Obsidian note search":
+    "Obsidian 笔记搜索",
+  "Reading an Obsidian note":
+    "阅读 Obsidian 笔记",
+  "Searching in an Obsidian note":
+    "在 Obsidian 笔记中搜索",
+  "List Obsidian notes":
+    "列出 Obsidian 笔记",
+  "List Obsidian folders":
+    "列出 Obsidian 文件夹",
+  "List Obsidian tags":
+    "列出 Obsidian 标签",
+  "Obsidian note details":
+    "Obsidian 笔记信息",
+  "Obsidian note links":
+    "Obsidian 笔记链接",
+  "Looking at the note open in Obsidian":
+    "查看 Obsidian 中打开的笔记",
+  "Reading Obsidian comments":
+    "读取 Obsidian 评论",
+  "Finding Obsidian comments":
+    "查找 Obsidian 评论",
+  "Using Obsidian notes":
+    "使用 Obsidian 笔记",
   "Item search":
     "条目搜索",
   "Fulltext search":
@@ -943,6 +969,8 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "保留",
   "Discard summary":
     "丢弃摘要",
+  "The summary could not be discarded. Try again.":
+    "没能丢弃摘要，请再试一次。",
 
   // react/components/agentRuns/ConversationOutline.tsx
   "Conversation outline":
@@ -2109,18 +2137,14 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "MCP 服务器",
   "The MCP server lets AI coding tools like Claude Code, Cursor, and Windsurf search and access your Zotero library.":
     "MCP 服务器让 Claude Code、Cursor、Windsurf 等 AI 编程工具可以搜索和访问你的 Zotero 文献库。",
-  "See our {guide} for setup instructions.":
-    "设置方法见我们的{guide}。",
-  "MCP server guide":
-    "MCP 服务器指南",
+  "Turn it on, then copy one of the configurations below into the tool’s MCP settings.":
+    "打开后，把下面的一份配置复制到那个工具的 MCP 设置里。",
   "Enable MCP Server":
     "启用 MCP 服务器",
   "Endpoint at localhost:{port}":
     "端点位于 localhost:{port}",
   "Expose your Zotero library to MCP-compatible AI tools":
     "把你的 Zotero 文献库开放给兼容 MCP 的 AI 工具",
-  "Only available with AlphainZ Pro":
-    "仅 AlphainZ Pro 可用",
   "Enable Create Note Tool":
     "启用“新建笔记”工具",
   "Allow MCP clients to create Zotero notes. Changing setting requires reloading of the MCP server.":
@@ -4999,4 +5023,52 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "AlphainZ 已完成",
   "Your response is ready. Click to open it.":
     "你的回答已准备好，点击打开。",
+
+  // packages/agent-core/src/run-state/toolLabels.ts (Obsidian tools)
+  "from line {line}":
+    "第 {line} 行起",
+  "\"{query}\" in {name}":
+    "{name}里的“{query}”",
+
+  // react/components/preferences/ObsidianVaultSection.tsx
+  "Obsidian Notes (AlphainO)":
+    "Obsidian 笔记（AlphainO）",
+  "While Obsidian is open, the chat can search your notes there, read them and read their comments through AlphainO, AlphainZ’s plugin for Obsidian.":
+    "Obsidian 开着的时候，对话可以经 AlphainO（AlphainZ 的 Obsidian 插件）搜你在 Obsidian 里的笔记、读笔记和笔记上的评论。",
+  "The chat only reads the notes, and what it reads is sent to your chat model like the rest of the conversation. Nothing is sent to Obsidian while it is closed.":
+    "对话只读这些笔记，不会改动它们；读到的内容会和对话的其他内容一样发给你的对话模型。Obsidian 没开时，AlphainZ 不会给 Obsidian 发送任何内容。",
+  "To connect, open Obsidian’s settings, go to AlphainO, and under “Claude (MCP)” turn on “Enable MCP Server”. That is a switch in AlphainO, not AlphainZ’s own MCP Server switch above.":
+    "连接方法：打开 Obsidian 的设置，进入 AlphainO，在“Claude（MCP）”下打开“启用 MCP 服务器”。这是 AlphainO 里的开关，不是上面 AlphainZ 自己的 MCP 服务器开关。",
+  "Use Obsidian notes":
+    "使用 Obsidian 笔记",
+  "Offer the chat AlphainO’s tools that only read, whenever Obsidian answers":
+    "Obsidian 有回应时，把 AlphainO 的只读工具交给对话",
+  "AlphainO port":
+    "AlphainO 端口",
+  "That is not a port number, so the default port, {port}, is used.":
+    "这不是端口号，所以会用默认端口 {port}。",
+  "The port of AlphainO’s MCP server. Change it only if you changed it in AlphainO.":
+    "AlphainO 的 MCP 服务器端口。只有在 AlphainO 里改过时才需要改。",
+  "Connection":
+    "连接",
+  "Not checked yet.":
+    "还没检查。",
+  "Checking…":
+    "正在检查…",
+  "Connected: the chat can use {count} of AlphainO’s tools, which only reads.":
+    "已连上：对话可以用 AlphainO 的 {count} 个只读工具。",
+  "Connected: the chat can use {count} of AlphainO’s tools, all of which only read.":
+    "已连上：对话可以用 AlphainO 的 {count} 个只读工具。",
+  "Connected, but none of AlphainO’s tools can be used by this version of AlphainZ.":
+    "已连上，但这个版本的 AlphainZ 用不了 AlphainO 的任何工具。",
+  "Not reachable: nothing answers on port {port}. Obsidian may be closed, “Enable MCP Server” may be off in AlphainO’s settings, or AlphainO may use another port.":
+    "连不上：端口 {port} 上没有回应。可能是 Obsidian 没开、AlphainO 设置里的“启用 MCP 服务器”没打开，或者 AlphainO 用的是别的端口。",
+  "Another program answers on this port, not AlphainO. Check the port number.":
+    "这个端口上回应的是别的程序，不是 AlphainO。请检查端口号。",
+  "Obsidian did not answer in time.":
+    "Obsidian 没有及时回应。",
+  "The check did not work: the answer on port {port} was not what AlphainZ expects. Check the port, and update AlphainO and AlphainZ if either is old.":
+    "检查没成功：端口 {port} 上的回应不是 AlphainZ 预期的。请检查端口；如果 AlphainO 或 AlphainZ 版本旧了，更新一下。",
+  "Check the connection to AlphainO":
+    "检查与 AlphainO 的连接",
 };

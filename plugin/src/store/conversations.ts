@@ -12,6 +12,7 @@ import type { AgentRun } from '@beaver/agent-core/agents/types';
 import type { ThreadCompaction } from '@beaver/agent-llm/threadCompaction';
 import { answerText } from '../agent/runTurn';
 import { attachedNotesOf, openNoteOf, quoteOf } from '../agent/quote';
+import { changesOf, mergeChanges, withChanges, type StoredChange } from '../permissions/records';
 
 export const CONVERSATION_FORMAT = 'alphainz.conversation';
 export const CONVERSATION_VERSION = 1;
@@ -43,6 +44,11 @@ export interface Conversation {
     updatedAt: string;
     /** When it was moved to the archive (deleted, restorable), or null. */
     archivedAt?: string | null;
+    /**
+     * The rolling summary the model reads instead of the oldest exchanges (AlphainZ's thread compaction,
+     * `src/agent/compaction.ts`), or null. The runs themselves are never changed by it.
+     */
+    compaction?: ThreadCompaction | null;
     runs: AgentRun[];
 }
 
@@ -121,12 +127,33 @@ export function toFile(conversation: Conversation, generatorVersion: string, dev
             createdAt: conversation.createdAt,
             updatedAt: conversation.updatedAt,
             archivedAt: conversation.archivedAt ?? null,
-            compaction: null,
+            compaction: conversation.compaction ?? null,
         },
         messages: transcript(conversation.runs),
         runs: conversation.runs,
         exportedBy: deviceId,
         exportedAt: now.toISOString(),
+    };
+}
+
+/** The longest summary a file may carry: past it, the rest is cut (AlphainZ's database reads a record the same way). */
+const MAX_STORED_SUMMARY_CHARS = 4000;
+
+/**
+ * A stored summary record, as AlphainZ's database reads one. The file may come from another computer or from
+ * AlphainZ, so an oversized summary is cut and a count that is not one reads as 1; anything unusable reads as no
+ * summary, and a request then replays the plain window instead of failing over a summary.
+ */
+export function compactionOf(raw: unknown): ThreadCompaction | null {
+    if (!raw || typeof raw !== 'object') return null;
+    const record = raw as Record<string, unknown>;
+    if (typeof record.summary !== 'string' || !record.summary.trim() || typeof record.throughRunId !== 'string') return null;
+    const count = record.runCount;
+    return {
+        summary: record.summary.length > MAX_STORED_SUMMARY_CHARS ? `${record.summary.slice(0, MAX_STORED_SUMMARY_CHARS)}…` : record.summary,
+        throughRunId: record.throughRunId,
+        createdAt: typeof record.createdAt === 'string' ? record.createdAt : '',
+        runCount: typeof count === 'number' && Number.isFinite(count) && count > 0 ? Math.floor(count) : 1,
     };
 }
 
@@ -148,8 +175,13 @@ export function fromFile(text: string): Conversation | null {
         createdAt: String(thread.createdAt ?? ''),
         updatedAt: String(thread.updatedAt ?? thread.createdAt ?? ''),
         archivedAt: typeof thread.archivedAt === 'string' && thread.archivedAt ? thread.archivedAt : null,
+        compaction: compactionOf(thread.compaction),
         runs: parsed.runs as AgentRun[],
     };
+}
+
+function waitingKey(id: string, runId: string): string {
+    return `${id}\u0000${runId}`;
 }
 
 export class ConversationStore {
@@ -214,21 +246,62 @@ export class ConversationStore {
         return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     }
 
+    /**
+     * Writes to each conversation's file, one after another: an answer's saves while it streams, a rename, a
+     * summary stored after the answer. A change made from what the file holds (`update`) then reads it after every
+     * write asked for before it, never in the middle of one.
+     */
+    private readonly queues = new Map<string, Promise<unknown>>();
+
+    private queued<T>(id: string, task: () => Promise<T>): Promise<T> {
+        const done = (this.queues.get(id) ?? Promise.resolve()).then(task, task);
+        const tail = done.catch(() => {});
+        this.queues.set(id, tail);
+        void tail.then(() => {
+            if (this.queues.get(id) === tail) this.queues.delete(id);
+        });
+        return done;
+    }
+
+    /**
+     * Change a conversation as its file holds it, after the writes already asked for. `change` returns the
+     * conversation to write, or null to leave the file as it is. Resolves to what was written, or null.
+     */
+    update(id: string, change: (current: Conversation) => Conversation | null, now = new Date()): Promise<Conversation | null> {
+        return this.queued(id, async () => {
+            const current = await this.load(id);
+            const next = current ? change(current) : null;
+            if (next) await this.write(next, now);
+            return next;
+        });
+    }
+
     /** Move a conversation to the archive (AlphainZ's delete): it stays restorable. */
     async archive(id: string, now = new Date()): Promise<void> {
-        const conversation = await this.load(id);
-        if (conversation) await this.save({ ...conversation, archivedAt: now.toISOString() }, now);
+        await this.update(id, (conversation) => ({ ...conversation, archivedAt: now.toISOString() }), now);
     }
 
     /** Bring a conversation back from the archive. */
     async restore(id: string, now = new Date()): Promise<void> {
-        const conversation = await this.load(id);
-        if (conversation) await this.save({ ...conversation, archivedAt: null }, now);
+        await this.update(id, (conversation) => ({ ...conversation, archivedAt: null }), now);
     }
 
     async rename(id: string, name: string, now = new Date()): Promise<void> {
-        const conversation = await this.load(id);
-        if (conversation) await this.save({ ...conversation, name: name.trim() }, now);
+        await this.update(id, (conversation) => ({ ...conversation, name: name.trim() }), now);
+    }
+
+    /**
+     * Store a conversation's summary, or none. With `onlyIfStill`, only while the summary the file has is still
+     * that one (compared by when it was written): a summary discarded while a new one was being written stays
+     * discarded, as AlphainZ re-reads before storing. Resolves to whether it was stored.
+     */
+    async setCompaction(id: string, record: ThreadCompaction | null, onlyIfStill?: ThreadCompaction | null): Promise<boolean> {
+        const written = await this.update(id, (conversation) =>
+            onlyIfStill !== undefined && (conversation.compaction?.createdAt ?? null) !== (onlyIfStill?.createdAt ?? null)
+                ? null
+                : { ...conversation, compaction: record },
+        );
+        return written !== null;
     }
 
     async load(id: string): Promise<Conversation | null> {
@@ -237,16 +310,80 @@ export class ConversationStore {
         return fromFile(await this.adapter.read(path));
     }
 
-    async save(conversation: Conversation, now = new Date()): Promise<void> {
+    /** A conversation as its file holds it once the writes already asked for are done (never in the middle of one). */
+    current(id: string): Promise<Conversation | null> {
+        return this.queued(id, () => this.load(id));
+    }
+
+    /**
+     * Write a whole conversation: its name, runs and archive state as given. Its summary stays what the file holds,
+     * read in turn with the other writes: only `setCompaction` changes it, so a copy of the chat made before a summary
+     * was stored or discarded (an answer's saves, a view that was closed meanwhile) cannot write the old one back.
+     * Likewise each run keeps the changes stored with it (`agent_actions`, src/permissions/records.ts), merged with any
+     * the copy carries: only `setRunChanges` changes them.
+     */
+    save(conversation: Conversation, now = new Date()): Promise<void> {
+        return this.queued(conversation.id, async () => {
+            const stored = await this.load(conversation.id).catch(() => null);
+            const runs = conversation.runs.map((run) => {
+                const held = stored?.runs.find((other) => other.id === run.id);
+                let changes = mergeChanges(changesOf(held), changesOf(run));
+                const key = waitingKey(conversation.id, run.id);
+                const waiting = this.waitingChanges.get(key);
+                if (waiting) {
+                    changes = mergeChanges(changes, waiting);
+                    this.waitingChanges.delete(key);
+                }
+                return changes.length > 0 || changesOf(run).length > 0 ? withChanges(run, changes) : run;
+            });
+            await this.write(stored ? { ...conversation, runs, compaction: stored.compaction ?? null } : { ...conversation, runs }, now);
+        });
+    }
+
+    /** Records stored for a run its file does not hold yet (an answer not saved yet): written with its first save. */
+    private readonly waitingChanges = new Map<string, StoredChange[]>();
+
+    /**
+     * Store a run's changes (the cards of src/permissions) in the conversation file, merged with the ones it holds
+     * (`mergeChanges`: a decision over a pending record, an applied change over anything else, else the later copy).
+     * The conversation's own times are left as they are: a decision on a card does not move the chat up the history.
+     */
+    setRunChanges(id: string, runId: string, changes: readonly StoredChange[]): Promise<void> {
+        return this.queued(id, async () => {
+            const current = await this.load(id).catch(() => null);
+            if (!current || !current.runs.some((run) => run.id === runId)) {
+                const key = waitingKey(id, runId);
+                this.waitingChanges.set(key, mergeChanges(this.waitingChanges.get(key) ?? [], changes));
+                return;
+            }
+            const runs = current.runs.map((run) => (run.id === runId ? withChanges(run, mergeChanges(changesOf(run), changes)) : run));
+            await this.write({ ...current, runs }, new Date());
+        });
+    }
+
+    /** One stored change as the conversation file holds it now, after the writes already asked for. */
+    storedChange(id: string, runId: string, changeId: string): Promise<StoredChange | null> {
+        return this.queued(id, async () => {
+            const current = await this.load(id).catch(() => null);
+            const run = current?.runs.find((other) => other.id === runId);
+            const fromFile = changesOf(run).find((change) => change.id === changeId) ?? null;
+            const waiting = (this.waitingChanges.get(waitingKey(id, runId)) ?? []).find((change) => change.id === changeId) ?? null;
+            return fromFile && waiting ? mergeChanges([fromFile], [waiting])[0] : fromFile ?? waiting;
+        });
+    }
+
+    private async write(conversation: Conversation, now: Date): Promise<void> {
         await this.ensureFolder();
         const file = toFile(conversation, this.generatorVersion, this.deviceId, now);
         await this.adapter.write(this.path(conversation.id), `${JSON.stringify(file, null, 2)}\n`);
     }
 
-    /** Delete a conversation for good (its file, which the vault's sync then removes everywhere). */
-    async remove(id: string): Promise<void> {
-        const path = this.path(id);
-        this.summaries.delete(path);
-        if (await this.adapter.exists(path)) await this.adapter.remove(path);
+    /** Delete a conversation for good (its file, which the vault's sync then removes everywhere), after its pending writes. */
+    remove(id: string): Promise<void> {
+        return this.queued(id, async () => {
+            const path = this.path(id);
+            this.summaries.delete(path);
+            if (await this.adapter.exists(path)) await this.adapter.remove(path);
+        });
     }
 }

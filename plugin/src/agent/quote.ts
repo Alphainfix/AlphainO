@@ -12,6 +12,7 @@
  */
 import type { AgentRun, BeaverAgentPrompt } from '@beaver/agent-core/agents/types';
 import type { CommentAnchor } from '../comments/anchor';
+import { describeFiles, type AttachedFile } from '../files/attachments';
 
 export interface Quote {
     /** The selected text, as it was. */
@@ -38,8 +39,10 @@ export interface AttachedImage {
 
 /** What goes with a question. */
 export interface QuestionContext {
-    /** Images pasted or dropped into the message box. */
+    /** Images pasted or dropped into the message box (before 11-30: kept in the vault). */
     images?: AttachedImage[];
+    /** Files dragged or pasted into the message box (since 11-30), pictures included. */
+    files?: AttachedFile[];
     /** The note open in the editor. */
     note?: string | null;
     /** Notes the user attached. */
@@ -53,6 +56,7 @@ export type PromptWithContext = BeaverAgentPrompt & {
     alphaino_note?: string;
     alphaino_notes?: string[];
     alphaino_images?: AttachedImage[];
+    alphaino_files?: AttachedFile[];
 };
 
 /** The longest passage carried into a question; the rest is said to be cut. */
@@ -81,6 +85,12 @@ export function imagesOf(prompt: BeaverAgentPrompt | undefined): AttachedImage[]
     return Array.isArray(images) ? images.filter((image) => image && typeof image.path === 'string' && image.path !== '') : [];
 }
 
+/** The files attached to a question, with what the model was given of each. */
+export function filesOf(prompt: BeaverAgentPrompt | undefined): AttachedFile[] {
+    const files = (prompt as PromptWithContext | undefined)?.alphaino_files;
+    return Array.isArray(files) ? files.filter((file) => file && typeof file.path === 'string' && typeof file.id === 'string') : [];
+}
+
 /** The stored prompt for a question and what it carries. */
 export function promptWithContext(question: string, context: QuestionContext): PromptWithContext {
     const prompt: PromptWithContext = { content: question };
@@ -88,6 +98,7 @@ export function promptWithContext(question: string, context: QuestionContext): P
     if (context.notes && context.notes.length > 0) prompt.alphaino_notes = [...context.notes];
     if (context.quote) prompt.alphaino_quote = context.quote;
     if (context.images && context.images.length > 0) prompt.alphaino_images = context.images.map((image) => ({ ...image }));
+    if (context.files && context.files.length > 0) prompt.alphaino_files = context.files.map((file) => ({ ...file }));
     return prompt;
 }
 
@@ -116,6 +127,7 @@ export function describeContext(prompt: BeaverAgentPrompt): string | null {
     if (images.length > 0) {
         lines.push(images.length === 1 ? 'The user attached an image to this message.' : `The user attached ${images.length} images to this message.`);
     }
+    lines.push(...describeFiles(filesOf(prompt)));
     if (quote) {
         const text = quote.text.length > MAX_QUOTE_CHARS ? `${quote.text.slice(0, MAX_QUOTE_CHARS)}…` : quote.text;
         const pdf = /\.pdf$/i.test(quote.path);
@@ -139,7 +151,16 @@ export function questionForModel(prompt: BeaverAgentPrompt): string {
     const question = prompt.content ?? '';
     const context = describeContext(prompt);
     if (!context) return question;
-    const asked = question.trim() || (quoteOf(prompt) ? 'Explain this passage.' : imagesOf(prompt).length > 0 ? 'What does this show?' : '');
+    const files = filesOf(prompt);
+    const asked =
+        question.trim()
+        || (quoteOf(prompt)
+            ? 'Explain this passage.'
+            : imagesOf(prompt).length > 0 || (files.length > 0 && files.every((file) => file.format === 'image'))
+                ? 'What does this show?'
+                : files.length > 0
+                    ? 'What is in the attached file?'
+                    : '');
     return asked ? `${context}\n\n${asked}` : context;
 }
 

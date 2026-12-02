@@ -1,0 +1,668 @@
+/*
+ * Comments: AlphainO's comment UI drawn as Orbit Comments 0.1.0-dev.12 draws it (2026-11-22). Two of Orbit's sheets,
+ * in Orbit's order:
+ * first the parts of Orbit's UI kit the comment UI uses (orbit-core/styles/*.css, which Orbit injects at runtime),
+ * then the plugin's own sheet (orbit-comments/styles.css). The rules are Orbit's as they are, with every `orbit-`
+ * prefix renamed `alphaino-` (classes, custom properties, keyframes). Left out: what only a team has (the Board,
+ * changes by other members, older resolved threads, conflicting versions, members). Rules marked "AlphainO:" are
+ * this port's own. Light and dark come from Obsidian's variables and `.theme-dark`, as in Orbit.
+ *
+ * Ported from Orbit Comments (MIT License, Copyright (c) 2026 Orbit Labs); see src/comments/anchor.ts for the full notice.
+ */
+
+/* ===== Kit: tokens (orbit-core/styles/tokens.css; the ones the rules below use) ===== */
+body {
+  --alphaino-ui-radius-s: 6px;
+  --alphaino-ui-radius-m: 10px;
+  --alphaino-ui-border: var(--background-modifier-border);
+  --alphaino-ui-border-strong: var(--background-modifier-border-hover);
+  --alphaino-ui-hover: var(--background-modifier-hover);
+  --alphaino-ui-body-size: 14px;
+  --alphaino-ui-focus: 0 0 0 2px hsla(var(--interactive-accent-hsl), .45);
+  --alphaino-ui-inset: 12px;
+  --alphaino-ui-avatar: 24px;
+  --alphaino-ui-indent: 32px;
+  --alphaino-ui-list-indent: 1.25em;
+  --alphaino-ui-control: 28px;
+  --alphaino-ui-control-s: 24px;
+  --alphaino-ui-control-l: 32px;
+  --alphaino-ui-space-1: 2px;
+  --alphaino-ui-space-2: 4px;
+  --alphaino-ui-space-3: 6px;
+  --alphaino-ui-space-4: 8px;
+  --alphaino-ui-radius-pill: 999px;
+  --alphaino-ui-text-xs: 11.5px;
+  --alphaino-ui-text-s: 12px;
+  --alphaino-ui-text-m: 13px;
+  --alphaino-ui-weight-strong: 600;
+  --alphaino-ui-elevation-1: 0 1px 1px rgba(0, 0, 0, .04), 0 1px 2px rgba(0, 0, 0, .06);
+  --alphaino-ui-elevation-3: 0 8px 24px rgba(0, 0, 0, .14), 0 2px 6px rgba(0, 0, 0, .08);
+  --alphaino-ui-overlay-bg: var(--background-primary);
+  /* AlphainO: the floating card is a popover (Obsidian's page previews' layer), under link suggestions, modals and menus. */
+  --alphaino-ui-z-overlay: var(--layer-popover, 30);
+  --alphaino-ui-feedback: 80ms;
+  --alphaino-ui-fast: 100ms;
+  --alphaino-ui-ease: cubic-bezier(.2, .8, .2, 1);
+  --alphaino-ui-busy-delay: 400ms;
+  --alphaino-ui-shadow-xs: var(--alphaino-ui-elevation-1);
+  --alphaino-ui-shadow-pop: var(--alphaino-ui-elevation-3);
+  --alphaino-ui-accent-soft: hsla(var(--interactive-accent-hsl), .12);
+  --alphaino-ui-accent-soft-hover: hsla(var(--interactive-accent-hsl), .18);
+  --alphaino-ui-focus-color: hsla(var(--interactive-accent-hsl), .7);
+  --alphaino-ui-focus-ring: 0 0 0 2px var(--alphaino-ui-focus-color);
+  --alphaino-ui-raised: var(--background-primary);
+  --alphaino-ui-raised-hover: color-mix(in srgb, var(--background-primary) 95%, var(--text-normal));
+  --alphaino-ui-raised-active: color-mix(in srgb, var(--background-primary) 90%, var(--text-normal));
+  --alphaino-ui-press: color-mix(in srgb, var(--text-normal) 10%, transparent);
+  --alphaino-ui-well: color-mix(in srgb, var(--text-normal) 5%, transparent);
+  --alphaino-ui-thumb: var(--background-primary);
+  --alphaino-ui-pop-bg: var(--alphaino-ui-overlay-bg);
+}
+.theme-dark {
+  --alphaino-ui-elevation-1: 0 1px 1px rgba(0, 0, 0, .18), 0 1px 2px rgba(0, 0, 0, .22);
+  --alphaino-ui-elevation-3: 0 12px 32px rgba(0, 0, 0, .44), 0 2px 8px rgba(0, 0, 0, .28);
+  --alphaino-ui-overlay-bg: var(--background-secondary);
+  --alphaino-ui-raised: color-mix(in srgb, var(--text-normal) 6%, transparent);
+  --alphaino-ui-raised-hover: color-mix(in srgb, var(--text-normal) 10%, transparent);
+  --alphaino-ui-raised-active: color-mix(in srgb, var(--text-normal) 14%, transparent);
+  --alphaino-ui-thumb: color-mix(in srgb, var(--text-normal) 13%, transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  body {
+    --alphaino-ui-feedback: 0ms;
+    --alphaino-ui-fast: 0ms;
+  }
+}
+
+/* ===== Kit: buttons, icon buttons, count, segmented control (orbit-core/styles/panel.css) =====
+   `body button.x` outranks Obsidian's own `button:not(.clickable-icon)`. */
+body button.alphaino-ui-btn {
+  --alphaino-ui-btn-h: var(--alphaino-ui-control);
+  position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: var(--alphaino-ui-btn-h); min-width: 0; padding: 0 12px; margin: 0;
+  border: 1px solid var(--alphaino-ui-border); border-radius: var(--alphaino-ui-radius-s);
+  background: var(--alphaino-ui-raised); color: var(--text-normal); box-shadow: var(--alphaino-ui-shadow-xs);
+  font: 500 13px / 1 var(--font-interface); white-space: nowrap; cursor: pointer; -webkit-user-select: none; user-select: none;
+  transition: background-color var(--alphaino-ui-feedback) ease, border-color var(--alphaino-ui-feedback) ease, color var(--alphaino-ui-feedback) ease,
+    box-shadow var(--alphaino-ui-feedback) ease, opacity var(--alphaino-ui-feedback) ease, transform var(--alphaino-ui-feedback) ease;
+}
+body button.alphaino-ui-btn:hover:not(:disabled, [aria-disabled="true"]) { background-color: var(--alphaino-ui-raised-hover); border-color: var(--alphaino-ui-border-strong); }
+body button.alphaino-ui-btn:active:not(:disabled, [aria-disabled="true"]) { background-color: var(--alphaino-ui-raised-active); box-shadow: none; transform: translateY(.5px); }
+body button.alphaino-ui-btn:focus-visible { outline: 2px solid var(--alphaino-ui-focus-color); outline-offset: 1px; }
+body button.alphaino-ui-btn:is(:disabled, [aria-disabled="true"]) { opacity: .5; box-shadow: none; cursor: not-allowed; }
+body button.alphaino-ui-btn svg { flex: 0 0 auto; width: 14px; height: 14px; }
+.alphaino-ui-btn-label { min-width: 0; overflow: hidden; line-height: 1.4; text-overflow: ellipsis; }
+body button.alphaino-ui-btn.mod-primary {
+  border-color: transparent; color: var(--text-on-accent); box-shadow: var(--alphaino-ui-shadow-xs);
+  background: linear-gradient(color-mix(in srgb, var(--text-on-accent) 16%, transparent) 0 1px, transparent 1px) var(--interactive-accent);
+}
+body button.alphaino-ui-btn.mod-primary:hover:not(:disabled, [aria-disabled="true"]) { background-color: color-mix(in srgb, var(--interactive-accent) 88%, var(--text-normal)); border-color: transparent; }
+body button.alphaino-ui-btn.mod-primary:active:not(:disabled, [aria-disabled="true"]) { background-color: color-mix(in srgb, var(--interactive-accent) 80%, var(--text-normal)); }
+body button.alphaino-ui-btn.mod-quiet { border-color: transparent; background: transparent; color: var(--text-muted); box-shadow: none; }
+body button.alphaino-ui-btn.mod-quiet:hover:not(:disabled, [aria-disabled="true"]) { background-color: var(--alphaino-ui-hover); border-color: transparent; color: var(--text-normal); }
+body button.alphaino-ui-btn.mod-quiet:active:not(:disabled, [aria-disabled="true"]) { background-color: var(--alphaino-ui-press); }
+body button.alphaino-ui-btn.mod-danger { color: var(--text-error); }
+body button.alphaino-ui-btn.mod-danger:hover:not(:disabled, [aria-disabled="true"]) { background-color: rgba(var(--color-red-rgb), .08); border-color: rgba(var(--color-red-rgb), .35); color: var(--text-error); }
+body button.alphaino-ui-btn.mod-danger:active:not(:disabled, [aria-disabled="true"]) { background-color: rgba(var(--color-red-rgb), .14); }
+body button.alphaino-ui-btn.mod-quiet.mod-danger:hover:not(:disabled, [aria-disabled="true"]) { border-color: transparent; }
+body button.alphaino-ui-btn.mod-primary.mod-danger { background-color: rgb(var(--color-red-rgb)); color: var(--text-on-accent); }
+body button.alphaino-ui-btn.mod-primary.mod-danger:hover:not(:disabled, [aria-disabled="true"]) { background-color: color-mix(in srgb, rgb(var(--color-red-rgb)) 88%, var(--text-normal)); border-color: transparent; color: var(--text-on-accent); }
+body button.alphaino-ui-btn.mod-primary.mod-danger:active:not(:disabled, [aria-disabled="true"]) { background-color: color-mix(in srgb, rgb(var(--color-red-rgb)) 80%, var(--text-normal)); }
+body button.alphaino-ui-btn:is(.mod-soft, [aria-pressed="true"]:not(.mod-primary)) { border-color: transparent; background: var(--alphaino-ui-accent-soft); color: var(--text-accent); box-shadow: none; }
+body button.alphaino-ui-btn:is(.mod-soft, [aria-pressed="true"]:not(.mod-primary)):hover:not(:disabled, [aria-disabled="true"]) { background-color: var(--alphaino-ui-accent-soft-hover); border-color: transparent; color: var(--text-accent); }
+body button.alphaino-ui-btn:is(.mod-soft, [aria-pressed="true"]:not(.mod-primary)):active:not(:disabled, [aria-disabled="true"]) { background-color: hsla(var(--interactive-accent-hsl), .24); }
+body button.alphaino-ui-btn.mod-link { height: auto; padding: 0; border: 0; border-radius: 3px; background: none; box-shadow: none; color: var(--text-accent); }
+body button.alphaino-ui-btn.mod-link:hover:not(:disabled, [aria-disabled="true"]) { background: none; text-decoration: underline; text-underline-offset: 2px; }
+body button.alphaino-ui-btn.mod-link:active:not(:disabled, [aria-disabled="true"]) { background: none; transform: none; }
+body button.alphaino-ui-btn.mod-small { --alphaino-ui-btn-h: var(--alphaino-ui-control-s); gap: 5px; padding: 0 9px; font-size: 12px; }
+body button.alphaino-ui-btn.mod-large { --alphaino-ui-btn-h: var(--alphaino-ui-control-l); gap: 8px; padding: 0 14px; }
+body button.alphaino-ui-btn.mod-large svg { width: 16px; height: 16px; }
+body button.alphaino-ui-btn.mod-link:is(.mod-small, .mod-large) { padding: 0; }
+body button.alphaino-ui-btn.mod-icon { width: var(--alphaino-ui-btn-h); padding: 0; }
+
+body button.alphaino-ui-icon-btn {
+  position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center;
+  width: var(--alphaino-ui-control); height: var(--alphaino-ui-control); min-width: var(--alphaino-ui-control); padding: 0; margin: 0;
+  border: 0; border-radius: var(--alphaino-ui-radius-s); background: transparent; box-shadow: none;
+  color: var(--text-muted); cursor: pointer;
+  transition: background-color var(--alphaino-ui-feedback) ease, color var(--alphaino-ui-feedback) ease, opacity var(--alphaino-ui-feedback) ease;
+}
+body button.alphaino-ui-icon-btn:hover:not(:disabled) { background-color: var(--alphaino-ui-hover); color: var(--text-normal); }
+body button.alphaino-ui-icon-btn:active:not(:disabled) { background-color: var(--alphaino-ui-press); }
+body button.alphaino-ui-icon-btn:focus-visible { outline: 2px solid var(--alphaino-ui-focus-color); outline-offset: 1px; box-shadow: none; }
+body button.alphaino-ui-icon-btn:disabled { opacity: .45; cursor: not-allowed; }
+body button.alphaino-ui-icon-btn:is([aria-pressed="true"], .is-active) { background-color: var(--alphaino-ui-accent-soft); color: var(--text-accent); }
+body button.alphaino-ui-icon-btn:is([aria-pressed="true"], .is-active):hover:not(:disabled) { background-color: var(--alphaino-ui-accent-soft-hover); color: var(--text-accent); }
+body button.alphaino-ui-icon-btn svg { flex: 0 0 auto; width: 16px; height: 16px; }
+body button.alphaino-ui-icon-btn.mod-small { width: var(--alphaino-ui-control-s); height: var(--alphaino-ui-control-s); min-width: var(--alphaino-ui-control-s); }
+body button.alphaino-ui-icon-btn.mod-small svg { width: 14px; height: 14px; }
+
+body .alphaino-ui-chip svg { width: 12px; height: 12px; }
+
+.alphaino-ui-count {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 18px; padding: 0 6px;
+  border-radius: 999px; background: var(--alphaino-ui-hover); color: var(--text-muted);
+  font: 600 11px / 1 var(--font-interface); font-variant-numeric: tabular-nums;
+}
+.alphaino-ui-count:empty { display: none; }
+
+.alphaino-ui-segmented {
+  position: relative; isolation: isolate; display: inline-flex; flex: none; align-items: center; gap: 2px; padding: 2px;
+  border-radius: calc(var(--alphaino-ui-radius-s) + 2px); background: var(--alphaino-ui-well);
+}
+body .alphaino-ui-segmented > button {
+  position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: calc(var(--alphaino-ui-control) - 4px); min-width: 0; padding: 0 10px; margin: 0;
+  border: 0; border-radius: var(--alphaino-ui-radius-s); background: transparent; box-shadow: none;
+  color: var(--text-muted); font: 500 13px / 1 var(--font-interface); white-space: nowrap; cursor: pointer;
+  transition: color var(--alphaino-ui-feedback) ease, background-color var(--alphaino-ui-feedback) ease, box-shadow var(--alphaino-ui-feedback) ease;
+}
+body .alphaino-ui-segmented > button:hover:not(:disabled) { color: var(--text-normal); }
+body .alphaino-ui-segmented > button:focus-visible { outline: 2px solid var(--alphaino-ui-focus-color); outline-offset: 1px; box-shadow: none; }
+body .alphaino-ui-segmented > button:disabled { opacity: .5; cursor: not-allowed; }
+body .alphaino-ui-segmented > button:is([aria-current="true"], [aria-pressed="true"], [aria-selected="true"], [aria-checked="true"], .is-active) {
+  background: var(--alphaino-ui-thumb); color: var(--text-normal); box-shadow: var(--alphaino-ui-shadow-xs), 0 0 0 1px var(--alphaino-ui-border);
+}
+.alphaino-ui-segmented.has-thumb::before {
+  content: ""; position: absolute; z-index: 0; top: 2px; bottom: 2px; left: 0; width: var(--alphaino-ui-thumb-w, 0); transform: translateX(var(--alphaino-ui-thumb-x, 0));
+  border-radius: var(--alphaino-ui-radius-s); background: var(--alphaino-ui-thumb); box-shadow: var(--alphaino-ui-shadow-xs), 0 0 0 1px var(--alphaino-ui-border);
+  transition: transform var(--alphaino-ui-fast) var(--alphaino-ui-ease);
+}
+body .alphaino-ui-segmented.has-thumb > button:is([aria-current="true"], [aria-pressed="true"], [aria-selected="true"], [aria-checked="true"], .is-active) { background: transparent; box-shadow: none; }
+body .alphaino-ui-segmented > button svg { flex: 0 0 auto; width: 14px; height: 14px; }
+
+.alphaino-ui-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+
+.alphaino-ui-spinner {
+  display: inline-block; flex: none; box-sizing: border-box; width: 14px; height: 14px; border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, currentColor 25%, transparent); border-top-color: currentColor; color: var(--text-muted);
+  animation: alphaino-ui-spin 700ms linear infinite;
+}
+@keyframes alphaino-ui-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+
+body button.alphaino-ui-btn > svg.alphaino-ui-btn-trail { width: 12px; height: 12px; margin-inline-end: -2px; color: var(--text-muted); transition: transform var(--alphaino-ui-fast) ease; }
+body button.alphaino-ui-btn:is(.mod-primary, .mod-soft, .mod-danger, .mod-link, [aria-pressed="true"]) > svg.alphaino-ui-btn-trail { color: inherit; }
+body button.alphaino-ui-btn[aria-expanded="true"]:not(.mod-primary, .mod-soft, .mod-link, [aria-pressed="true"]) { background-color: var(--alphaino-ui-raised-active); border-color: var(--alphaino-ui-border-strong); }
+body button.alphaino-ui-btn.mod-quiet[aria-expanded="true"]:not([aria-pressed="true"]) { background-color: var(--alphaino-ui-press); border-color: transparent; color: var(--text-normal); }
+
+@media (prefers-reduced-motion: reduce) {
+  body button.alphaino-ui-btn, body button.alphaino-ui-icon-btn, body .alphaino-ui-segmented > button, .alphaino-ui-segmented.has-thumb::before { transition: none; }
+  body button.alphaino-ui-btn:active:not(:disabled, [aria-disabled="true"]) { transform: none; }
+  .alphaino-ui-spinner { animation-duration: 1.6s; }
+  body button.alphaino-ui-btn > svg.alphaino-ui-btn-trail { transition: none; }
+}
+
+body :is(button.alphaino-ui-btn, button.alphaino-ui-icon-btn, .alphaino-ui-count, .alphaino-ui-segmented, .alphaino-ui-segmented > button, .alphaino-ui-spinner)[hidden] { display: none; }
+
+/* ===== Kit: Markdown, the six-line clamp, Show more, the live editor (orbit-core/styles/markdown.css) ===== */
+.alphaino-ui-markdown { min-width: 0; color: var(--text-normal); font-size: var(--alphaino-ui-body-size); line-height: 1.6; overflow-wrap: anywhere; }
+.alphaino-ui-markdown > :first-child, .alphaino-ui-markdown > div > :first-child { margin-top: 0; }
+.alphaino-ui-markdown > :last-child, .alphaino-ui-markdown > div > :last-child { margin-bottom: 0; }
+body div.alphaino-ui-markdown :is(p, ul, ol, blockquote, pre, table) { margin-block: .45em; }
+body .alphaino-ui-markdown :is(h1, h2, h3, h4, h5, h6) { margin: .8em 0 .35em; padding: 0; line-height: 1.35; }
+body .alphaino-ui-markdown h1 { font-size: 1.25em; } body .alphaino-ui-markdown h2 { font-size: 1.15em; } body .alphaino-ui-markdown h3 { font-size: 1.07em; }
+body .alphaino-ui-markdown :is(h4, h5, h6) { font-size: 1em; }
+body div.alphaino-ui-markdown :is(ul, ol) { padding-inline-start: var(--alphaino-ui-list-indent); margin-inline-start: 0; list-style: none; }
+body div.alphaino-ui-markdown ol { padding-inline-start: 1.6em; }
+body div.alphaino-ui-markdown li { position: relative; margin-inline-start: 0; list-style: none; }
+body div.alphaino-ui-markdown li > p:first-child { margin-top: 0; }
+body .alphaino-ui-markdown li > :is(.list-bullet, .list-collapse-indicator) { display: none; }
+body .alphaino-ui-markdown ul > li:not(.task-list-item)::before {
+  content: ""; position: absolute; inset-inline-start: calc(-1 * var(--alphaino-ui-list-indent)); top: calc(.5lh - 2.5px);
+  width: 5px; height: 5px; border-radius: 50%; background: var(--list-marker-color, var(--text-faint));
+}
+body .alphaino-ui-markdown ol > li::before {
+  content: counter(list-item) "."; position: absolute; inset-inline-start: -1.6em;
+  color: var(--list-marker-color, var(--text-muted)); font-variant-numeric: tabular-nums;
+}
+body .alphaino-ui-markdown ul.contains-task-list { padding-inline-start: calc(var(--checkbox-size, 15px) * 1.5); }
+body .alphaino-ui-markdown ul.contains-task-list > li:not(.task-list-item)::before { inset-inline-start: calc(var(--checkbox-size, 15px) * -1.5); }
+body .alphaino-ui-markdown pre, .alphaino-ui-markdown .math-block, .alphaino-ui-markdown mjx-container[display="true"] { max-width: 100%; overflow-x: auto; }
+.alphaino-ui-markdown table { display: block; max-width: 100%; overflow-x: auto; }
+body .alphaino-ui-markdown img { max-width: 100%; height: auto; }
+.alphaino-ui-markdown .frontmatter, .alphaino-ui-markdown .frontmatter-container, .alphaino-ui-markdown .metadata-container { display: none; }
+
+.alphaino-ui-clamp { position: relative; max-height: var(--alphaino-ui-clamp-height, 13.5em); overflow: hidden; }
+.alphaino-ui-clamp:not(.is-expanded) {
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 3.2em), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 3.2em), transparent);
+}
+.alphaino-ui-clamp.is-expanded { max-height: none; overflow: visible; }
+body button.alphaino-ui-more {
+  display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 6px; margin: 4px 0 0 -6px;
+  border: 0; border-radius: var(--alphaino-ui-radius-s); background: transparent; box-shadow: none;
+  color: var(--text-accent); font: 500 12px / 1 var(--font-interface); cursor: pointer;
+}
+body button.alphaino-ui-more:hover { background: hsla(var(--interactive-accent-hsl), .1); }
+body button.alphaino-ui-more:focus-visible { outline: none; box-shadow: var(--alphaino-ui-focus-ring); }
+.alphaino-live-editor { min-width: 0; border: 1px solid var(--background-modifier-border); border-radius: 8px; background: var(--background-primary); transition: border-color var(--alphaino-ui-feedback) ease, box-shadow var(--alphaino-ui-feedback) ease; }
+.alphaino-live-editor:focus-within { border-color: var(--interactive-accent); box-shadow: 0 0 0 2px hsla(var(--interactive-accent-hsl), .16); }
+.alphaino-live-editor .markdown-source-view.mod-cm6 { height: auto; background: transparent; }
+.alphaino-live-editor .markdown-source-view.mod-cm6 .cm-editor { height: auto; min-height: var(--alphaino-live-editor-min, 4.5em); max-height: var(--alphaino-live-editor-max, min(45vh, 360px)); background: transparent; }
+.alphaino-live-editor .markdown-source-view.mod-cm6 .cm-scroller { padding: 7px 10px; overflow: auto; font-size: 14px; line-height: 1.55; }
+.alphaino-live-editor .markdown-source-view.mod-cm6 .cm-sizer { max-width: none; min-height: 0 !important; margin: 0 !important; padding: 0 !important; }
+.alphaino-live-editor .markdown-source-view.mod-cm6 .cm-contentContainer { min-height: 0; }
+.alphaino-live-editor .markdown-source-view.mod-cm6 .cm-content { min-height: calc(var(--alphaino-live-editor-min, 4.5em) - 1.5em); padding: 0; }
+.alphaino-live-editor :is(.inline-title, .metadata-container, .embedded-backlinks, .cm-gutters) { display: none; }
+.alphaino-live-editor-input { display: block; box-sizing: border-box; width: 100%; min-height: var(--alphaino-live-editor-min, 4.5em); max-height: var(--alphaino-live-editor-max, 45vh); padding: 7px 10px; border: 0; border-radius: 8px; box-shadow: none; background: transparent; overflow-y: auto; resize: none; font-family: var(--font-text); font-size: 14px; line-height: 1.55; }
+.alphaino-live-editor-input:focus { outline: none; box-shadow: none; }
+.alphaino-live-editor-preview { padding: 7px 10px; border-top: 1px dashed var(--background-modifier-border); overflow-wrap: anywhere; font-size: 13px; }
+.alphaino-live-editor.is-disabled { opacity: .6; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { .alphaino-live-editor { transition: none; } }
+
+body :is(button.alphaino-ui-more, .alphaino-live-editor-input)[hidden] { display: none; }
+
+/* ===== Kit: a control at work, a sent comment being saved (orbit-core/styles/loading.css) ===== */
+body :is(button.alphaino-ui-btn, button.alphaino-ui-icon-btn).is-pressed[aria-disabled="true"] { opacity: 1; cursor: progress; }
+body :is(button.alphaino-ui-btn, button.alphaino-ui-icon-btn).is-pressed[aria-disabled="true"]:not(.mod-link) { box-shadow: inset 0 0 0 100vmax var(--alphaino-ui-press); }
+body :is(button.alphaino-ui-btn:not(.mod-large), button.alphaino-ui-icon-btn.mod-small).is-busy > .alphaino-ui-spinner { width: 14px; height: 14px; color: inherit; }
+body :is(button.alphaino-ui-btn.mod-large, button.alphaino-ui-icon-btn:not(.mod-small)).is-busy > .alphaino-ui-spinner { width: 16px; height: 16px; color: inherit; }
+body :is(button.alphaino-ui-btn, button.alphaino-ui-icon-btn).is-busy > .alphaino-ui-spinner + svg { display: none; }
+body :is(button.alphaino-ui-btn, button.alphaino-ui-icon-btn).is-busy-centred > .alphaino-ui-spinner { position: absolute; inset: 0; margin: auto; }
+body :is(button.alphaino-ui-btn, button.alphaino-ui-icon-btn).is-busy-centred > :not(.alphaino-ui-spinner) { opacity: 0; }
+body :is(button.alphaino-ui-btn, button.alphaino-ui-icon-btn).is-busy-centred { -webkit-text-fill-color: transparent; }
+
+.alphaino-ui-optimistic.is-pending { animation: alphaino-ui-pending var(--alphaino-ui-fast) ease var(--alphaino-ui-busy-delay) forwards; }
+@keyframes alphaino-ui-pending { to { opacity: .55; } }
+.alphaino-ui-mark-failed {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--alphaino-ui-space-1) var(--alphaino-ui-space-3); grid-column: 1 / -1; min-width: 0;
+  color: var(--text-error); font-size: var(--alphaino-ui-text-s); line-height: 1.45;
+}
+.alphaino-ui-mark-failed-text { min-width: 0; overflow-wrap: anywhere; }
+.alphaino-ui-mark-failed[hidden] { display: none; }
+
+/* ===== Kit: the floating card's box (orbit-core/styles/overlay.css) ===== */
+.alphaino-ui-overlay {
+  position: fixed;
+  z-index: var(--alphaino-ui-z-overlay, var(--layer-popover, 30));
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  min-width: 180px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  padding: var(--alphaino-ui-space-2, 4px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--alphaino-ui-border, var(--background-modifier-border));
+  border-radius: var(--alphaino-ui-radius-m, 10px);
+  background-color: var(--alphaino-ui-overlay-bg, var(--alphaino-ui-pop-bg, var(--background-primary)));
+  box-shadow: var(--alphaino-ui-elevation-3, var(--alphaino-ui-shadow-pop));
+  color: var(--text-normal);
+  font: 400 var(--alphaino-ui-text-m, 13px) / 1.4 var(--font-interface);
+  text-align: start;
+  transition: opacity var(--alphaino-ui-fast) var(--alphaino-ui-ease), transform var(--alphaino-ui-fast) var(--alphaino-ui-ease);
+}
+.alphaino-ui-overlay:focus-visible { outline: 2px solid var(--alphaino-ui-focus-color); outline-offset: -2px; }
+@starting-style {
+  .alphaino-ui-overlay { opacity: 0; transform: translateY(4px); }
+  .alphaino-ui-overlay[data-side="top"] { transform: translateY(-4px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .alphaino-ui-overlay { transition: none; }
+}
+.alphaino-ui-overlay[hidden] { display: none; }
+
+/* ===== Kit: chips (orbit-core/styles/controls.css; the tones the comments use) ===== */
+body .alphaino-ui-chip { --alphaino-ui-tone: var(--mono-rgb-100, 120, 120, 120); }
+body .alphaino-ui-chip[data-tone="green"] { --alphaino-ui-tone: var(--color-green-rgb); }
+body .alphaino-ui-chip[data-tone="orange"] { --alphaino-ui-tone: var(--color-orange-rgb); }
+
+body .alphaino-ui-chip {
+  --alphaino-ui-chip-ink: color-mix(in srgb, rgb(var(--alphaino-ui-tone)) 55%, var(--text-normal));
+  --alphaino-ui-chip-edge: rgba(var(--alphaino-ui-tone), .35);
+  display: inline-flex; flex: none; align-items: center; gap: var(--alphaino-ui-space-2); box-sizing: border-box;
+  min-width: 0; max-width: 100%; height: 20px; padding: 0 var(--alphaino-ui-space-4); border-radius: var(--alphaino-ui-radius-pill);
+  background: rgba(var(--alphaino-ui-tone), .12); color: var(--alphaino-ui-chip-ink);
+  font: var(--alphaino-ui-weight-strong) var(--alphaino-ui-text-xs) / 1 var(--font-interface); white-space: nowrap; vertical-align: middle;
+}
+body .alphaino-ui-chip:is([data-tone="gray"], :not([data-tone])) { background: var(--alphaino-ui-hover); color: var(--text-muted); }
+body .alphaino-ui-chip[data-tone="accent"] {
+  --alphaino-ui-chip-ink: var(--text-accent); --alphaino-ui-chip-edge: hsla(var(--interactive-accent-hsl), .35);
+  background: hsla(var(--interactive-accent-hsl), .14); color: var(--alphaino-ui-chip-ink);
+}
+@supports (color: oklch(from red l c h)) {
+  body .alphaino-ui-chip { --alphaino-ui-chip-ink: oklch(from rgb(var(--alphaino-ui-tone)) min(l, .47) c h); }
+  body.theme-dark .alphaino-ui-chip { --alphaino-ui-chip-ink: oklch(from rgb(var(--alphaino-ui-tone)) max(l, .78) c h); }
+  body .alphaino-ui-chip[data-tone="accent"] { --alphaino-ui-chip-ink: oklch(from hsl(var(--interactive-accent-hsl)) min(l, .47) c h); }
+  body.theme-dark .alphaino-ui-chip[data-tone="accent"] { --alphaino-ui-chip-ink: oklch(from hsl(var(--interactive-accent-hsl)) max(l, .78) c h); }
+}
+body .alphaino-ui-chip[hidden] { display: none; }
+
+/* ===== Kit: avatars (orbit-core/styles/collab-people.css) ===== */
+.alphaino-person {
+  --alphaino-person-hue: 215;
+  display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center;
+  width: 26px; height: 26px; min-width: 26px; padding: 0; border-radius: 50%;
+  border: 1px solid hsl(var(--alphaino-person-hue) 45% 55% / 30%);
+  background: hsl(var(--alphaino-person-hue) 55% 90%); color: hsl(var(--alphaino-person-hue) 65% 24%);
+  box-shadow: none; font: 600 10px / 1 var(--font-interface); letter-spacing: .02em;
+  vertical-align: middle; user-select: none; text-decoration: none;
+}
+.theme-dark .alphaino-person { background: hsl(var(--alphaino-person-hue) 28% 26%); color: hsl(var(--alphaino-person-hue) 65% 86%); }
+.alphaino-person-cjk { font-size: 12px; letter-spacing: 0; }
+body .alphaino-person[hidden] { display: none; }
+/* AlphainO: its own avatar shows the panda (the line drawing of src/icon.ts, in the avatar's ink) where the others show
+   initials. It is sized in ems, so each place that sizes an avatar's initials sizes the panda with them: 16px in the
+   26px circle, 14.4px in a thread's 24px one, 12.8px in a margin note's 20px one. */
+.alphaino-person.alphaino-person-icon > svg { flex: none; width: 1.6em; height: 1.6em; margin: 0; }
+
+/* ===== Kit: a comment being shown flashes (orbit-core/styles/flash.css). Orbit's class is `orbit-reveal-flash`;
+   src/comments/ui/dom.ts writes `alphaino-flash`, and the plain rename `alphaino-reveal-flash` is kept as well. ===== */
+@keyframes alphaino-reveal-fade {
+  0%, 35% { background-color: color-mix(in srgb, var(--interactive-accent) 26%, transparent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--interactive-accent) 45%, transparent); }
+  100% { background-color: transparent; box-shadow: 0 0 0 2px transparent; }
+}
+.alphaino-flash, .alphaino-reveal-flash { animation: alphaino-reveal-fade var(--alphaino-reveal-ms, 1800ms) ease-out forwards; border-radius: var(--radius-s, 4px); }
+.cm-line:is(.alphaino-flash, .alphaino-reveal-flash) { border-radius: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .alphaino-flash, .alphaino-reveal-flash { animation: none; background-color: color-mix(in srgb, var(--interactive-accent) 20%, transparent); outline: 2px solid var(--interactive-accent); outline-offset: 1px; }
+  .cm-line:is(.alphaino-flash, .alphaino-reveal-flash) { outline: none; }
+}
+
+/* ===== Orbit Comments (orbit-comments/styles.css) ===== */
+
+/* The selection pill ("Comment on selection"), the editor's underlines, the Reading view's bars, and their flash. */
+body button.alphaino-ui-btn.alphaino-comment-selection { max-width: min(280px, calc(100vw - 16px)); box-shadow: var(--shadow-s); }
+.alphaino-comment-selection-icon { display: inline-flex; }
+.alphaino-comment-selection[hidden] { display: none !important; }
+.cm-content .alphaino-comment-underline { box-decoration-break: clone; -webkit-box-decoration-break: clone; cursor: pointer; }
+.cm-content .alphaino-comment-underline.is-hovered { border-radius: 2px; background-color: rgba(var(--color-yellow-rgb), .28); }
+.alphaino-comment-reading-marks { pointer-events: none; position: fixed; inset: 0; z-index: 2; overflow: hidden; }
+.alphaino-comment-reading-line { position: fixed; height: 2px; pointer-events: none; }
+.alphaino-comment-reading-line.is-hovered { height: 3px; box-shadow: 0 0 0 1px rgba(var(--color-yellow-rgb), .6); }
+@keyframes alphaino-comment-flash { 0%, 40% { background-color: rgba(var(--color-yellow-rgb), .55); } 100% { background-color: rgba(var(--color-yellow-rgb), 0); } }
+@keyframes alphaino-comment-flash-line { 0%, 40% { box-shadow: 0 0 0 3px rgba(var(--color-yellow-rgb), .65); } 100% { box-shadow: 0 0 0 0 rgba(var(--color-yellow-rgb), 0); } }
+.cm-content .alphaino-comment-underline.is-flash { border-radius: 2px; animation: alphaino-comment-flash 1.6s ease-out; }
+.alphaino-comment-reading-line.is-flash { height: 3px; animation: alphaino-comment-flash-line 1.6s ease-out; }
+
+/* Reading view: "Comment on this passage" in a section's corner. */
+.alphaino-comments-section { position: relative; }
+body button.alphaino-ui-icon-btn.alphaino-comments-passage { position: absolute; bottom: 0; inset-inline-end: 0; z-index: 1; background-color: var(--background-primary); opacity: 0; transition: opacity var(--alphaino-ui-feedback, 80ms) ease, background-color var(--alphaino-ui-feedback, 80ms) ease; }
+.alphaino-comments-section:is(:hover, :focus-within) > .alphaino-comments-passage { opacity: .65; }
+.alphaino-comments-passage:hover, .alphaino-comments-passage:focus-visible { opacity: 1; }
+@media (hover: none) { .alphaino-comments-passage { opacity: .65; } }
+
+/* A passage whose text was deleted: a dot in its author's colour. */
+.cm-content .alphaino-comment-point {
+  display: inline-block; width: 7px; height: 7px; margin: 0 2px; vertical-align: middle; border-radius: 50%; cursor: pointer;
+  background: hsl(var(--alphaino-person-hue, 45) 65% 50%); box-shadow: 0 0 0 2px var(--background-primary);
+}
+.cm-content .alphaino-comment-point.is-hovered { box-shadow: 0 0 0 2px rgba(var(--color-yellow-rgb), .6); }
+.cm-content .alphaino-comment-point.is-flash { animation: alphaino-comment-flash-line 1.6s ease-out; }
+
+/* The floating card: a new comment on a passage, or a thread beside its passage. */
+body .alphaino-ui-overlay.alphaino-comments-popover[data-kind="dialog"] { gap: 8px; padding: 10px 12px 12px; }
+.alphaino-comments-popover-anchor { position: fixed; top: 0; left: 0; pointer-events: none; }
+.alphaino-comments-popover-head { display: flex; align-items: center; gap: 6px; }
+.alphaino-comments-popover-head > :last-child { margin-inline-start: auto; }
+.alphaino-comments-popover-title { margin: 0; color: var(--text-muted); font: 600 12px / 1.3 var(--font-interface); }
+
+.alphaino-comments-popover-quote, .alphaino-comments-note-quote .alphaino-comments-quote-render {
+  max-height: 7.5em; overflow: hidden; padding: 2px 0 2px 8px; border-inline-start: 3px solid rgba(var(--color-yellow-rgb), .7);
+  color: var(--text-normal); font: 400 12.5px / 1.5 var(--font-text);
+}
+.alphaino-comments-popover-quote.is-document { border-inline-start-color: var(--interactive-accent); color: var(--text-muted); }
+:is(.alphaino-comments-popover-quote, .alphaino-comments-quote-render) :is(p, ul, ol, blockquote, pre, table) { margin-block: 0 .3em; }
+:is(.alphaino-comments-popover-quote, .alphaino-comments-quote-render) > .markdown-rendered > :last-child { margin-bottom: 0; }
+.alphaino-comments-popover-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.alphaino-comments-popover-actions > .alphaino-discussion-hint { margin-inline-end: auto; }
+.alphaino-comments-popover .alphaino-discussion-error { margin: 0; }
+.alphaino-comments-popover .alphaino-discussion > .alphaino-discussion-toggle { display: none; }
+.alphaino-comments-popover .alphaino-discussion-body { margin-top: 0; padding-top: 0; border-top: 0; }
+/* AlphainO: what the card hides stays hidden (its Send row while a sent comment is saved), as Orbit's later comment
+   panel has it (`.orbit-comment-panel [hidden]`); in dev.12 the row's own `display: flex` kept it on screen. */
+.alphaino-comments-popover [hidden] { display: none !important; }
+
+/* The margin: notes beside the text in Live Preview, Source mode and Reading view; the text column makes room. */
+.alphaino-comments-margin { position: absolute; top: 0; left: 0; z-index: 3; box-sizing: border-box; pointer-events: none; color: var(--text-normal); font-family: var(--font-interface); font-size: 12px; line-height: var(--line-height-tight); text-align: start; white-space: normal; }
+.alphaino-comments-margin [hidden] { display: none !important; }
+.alphaino-comments-margin :is(.alphaino-comments-note-status, .alphaino-comments-note-quote, .alphaino-discussion-error) { margin: 0; }
+.alphaino-comments-margin-host { position: relative; }
+.alphaino-comments-sent { color: var(--text-normal); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.alphaino-comments-sent :is(p, ul, ol, blockquote, pre, table) { margin-block: 0 .3em; }
+.markdown-source-view.mod-cm6.alphaino-comments-reserve .cm-scroller .cm-sizer,
+.markdown-reading-view .markdown-preview-view.alphaino-comments-reserve .markdown-preview-sizer { margin-inline-end: var(--alphaino-comments-reserve, 312px); }
+.markdown-source-view.mod-cm6.alphaino-comments-glide .cm-scroller .cm-sizer,
+.markdown-reading-view .markdown-preview-view.alphaino-comments-glide .markdown-preview-sizer { margin-inline-end: calc(var(--alphaino-comments-reserve, 312px) * var(--alphaino-comments-glide)); }
+.markdown-source-view.mod-cm6.is-readable-line-width.alphaino-comments-glide .cm-scroller .cm-sizer,
+.markdown-reading-view .markdown-preview-view.is-readable-line-width.alphaino-comments-glide .markdown-preview-sizer {
+  --alphaino-comments-center: max(0px, (100% - var(--file-line-width)) / 2);
+  margin-inline-start: calc(var(--alphaino-comments-center) * (1 - var(--alphaino-comments-glide)) + max(0px, 100% - var(--file-line-width) - var(--alphaino-comments-reserve, 312px)) * var(--alphaino-comments-glide));
+  margin-inline-end: calc(var(--alphaino-comments-center) * (1 - var(--alphaino-comments-glide)) + var(--alphaino-comments-reserve, 312px) * var(--alphaino-comments-glide));
+}
+
+/* The margin's header bar (title and count, Unresolved / All, tools, "N need attention"). */
+.alphaino-comments-margin-top { position: sticky; top: 0; z-index: 4; height: 0; pointer-events: none; }
+.alphaino-comments-margin.is-compact .alphaino-comments-margin-top { position: static; }
+.alphaino-comments-margin-header {
+  position: absolute; top: 0; inset-inline: 0; box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 5px 5px 5px 10px;
+  border: 1px solid var(--background-modifier-border); border-radius: 10px; background: var(--background-primary); box-shadow: var(--shadow-s); pointer-events: auto;
+}
+.alphaino-comments-margin-title { display: inline-flex; align-items: center; gap: 6px; margin-inline-end: auto; font: 650 13px / 1.2 var(--font-interface); white-space: nowrap; }
+.alphaino-comments-margin-tools { display: inline-flex; align-items: center; gap: 0; }
+body .alphaino-comments-margin button.alphaino-ui-btn.alphaino-comments-margin-attention { flex: 1 0 100%; justify-content: flex-start; }
+.alphaino-comments-margin-attention > svg { color: rgb(var(--color-orange-rgb)); }
+
+/* A margin note: the thread's first comment, its passage's state, replies and reactions; open, the whole thread. */
+.alphaino-comments-note {
+  position: absolute; top: 0; inset-inline: 0; transform: translateY(var(--alphaino-comments-note-top, 0px)); box-sizing: border-box; display: flex; flex-direction: column; gap: 4px; padding: 7px calc(var(--alphaino-ui-inset, 12px) - 1px);
+  border: 1px solid var(--background-modifier-border); border-radius: 10px; background: var(--background-primary); box-shadow: var(--shadow-s);
+  pointer-events: auto; cursor: pointer; overflow-wrap: anywhere;
+}
+/* AlphainO: alphaino.css still has the old comments list's `.alphaino-comments-note` (faint, small type); a margin note
+   takes its colour and type size from the margin, as in Orbit. */
+.alphaino-comments-margin .alphaino-comments-note { color: inherit; font-size: inherit; }
+.alphaino-comments-note:hover, .alphaino-comments-note.is-hovered { border-color: var(--background-modifier-border-hover); box-shadow: 0 0 0 1px rgba(var(--color-yellow-rgb), .55), var(--shadow-s); }
+.alphaino-comments-note:focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 1px; }
+.alphaino-comments-note:is(.is-expanded, .is-draft) { z-index: 1; cursor: default; box-shadow: var(--shadow-l); }
+.alphaino-comments-note.is-active, .alphaino-comments-note.is-draft { border-color: hsla(var(--interactive-accent-hsl), .45); box-shadow: inset 3px 0 0 var(--interactive-accent), var(--shadow-l); }
+.alphaino-comments-note.is-resolved:not(.is-expanded, :hover) { opacity: .68; }
+.alphaino-comments-note { transition: transform var(--alphaino-ui-fast, 100ms) ease, box-shadow var(--alphaino-ui-feedback, 80ms) ease, border-color var(--alphaino-ui-feedback, 80ms) ease; }
+.alphaino-comments-margin.is-gliding .alphaino-comments-note,
+.alphaino-comments-margin.is-scrolling .alphaino-comments-note { transition: none; }
+.alphaino-comments-note-head { display: flex; align-items: center; gap: 6px; min-width: 0; line-height: 20px; }
+.alphaino-comments-note-author { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
+.alphaino-comments-note-author .alphaino-person { width: 20px; height: 20px; min-width: 20px; font-size: 8px; }
+.alphaino-comments-note-name { overflow: hidden; color: var(--text-normal); font-weight: 600; font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.alphaino-comments-note-time { flex: 0 0 auto; color: var(--text-faint); font-size: 11.5px; white-space: nowrap; }
+.alphaino-comments-note-ghost { flex: 0 0 auto; width: 20px; height: 20px; border-radius: 50%; background: var(--background-modifier-border); box-shadow: inset 0 0 0 1px var(--background-modifier-border-hover); }
+.alphaino-comments-note-name.is-deleted { color: var(--text-muted); font-weight: 500; }
+.alphaino-comments-note-undo { display: none; align-items: center; gap: 0 6px; min-height: 22px; color: var(--text-muted); font-size: 12.5px; }
+.alphaino-comments-note.is-ghost { cursor: default; }
+.alphaino-comments-note.is-ghost:not(.is-expanded) > :not(.alphaino-comments-note-undo, .alphaino-comments-note-marker) { display: none; }
+.alphaino-comments-note.is-ghost:not(.is-expanded) > .alphaino-comments-note-undo { display: flex; }
+.alphaino-comments-note-body { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; max-height: calc(3em + 2px); overflow: hidden; color: var(--text-normal); font-size: 13px; line-height: 1.5; }
+.alphaino-comments-note-body :is(p, ul, ol, blockquote, pre, table, h1, h2, h3, h4, h5, h6) { margin-block: 0; font-size: inherit; }
+.alphaino-comments-note-body :is(.math-block, mjx-container[display="true"]) { margin: 0; }
+.alphaino-comments-note-status { color: var(--text-muted); font-size: 11.5px; }
+.alphaino-comments-note.is-lost { border-style: dashed; }
+.alphaino-comments-note-passage { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding-inline-start: 6px; border-inline-start: 2px solid var(--color-orange); color: var(--text-muted); font-size: 11.5px; line-height: 1.45; }
+.alphaino-comments-note.is-reselecting .alphaino-comments-note-passage { border-inline-start-color: var(--interactive-accent); }
+.alphaino-comments-note-range { flex: 0 0 auto; }
+.alphaino-comments-note-range[hidden], .alphaino-comments-popover-range[hidden], .alphaino-comments-popover-range > [hidden] { display: none !important; }
+.alphaino-comments-popover-range { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; margin-block: 4px; color: var(--text-muted); font-size: 11.5px; line-height: 1.45; }
+.alphaino-comments-popover-range > span { flex: 1 1 12em; }
+.alphaino-comments-note-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; color: var(--text-muted); font-size: 11.5px; }
+.alphaino-comments-note-foot:empty { display: none; }
+.alphaino-comments-note-replies { display: inline-flex; align-items: center; gap: 4px; }
+.alphaino-comments-note-replies svg, .alphaino-comments-note-reaction svg { width: 12px; height: 12px; }
+.alphaino-comments-note-reaction { display: inline-flex; align-items: center; gap: 3px; }
+.alphaino-comments-note-foot .alphaino-ui-chip { height: 18px; padding: 0 7px; font-size: 11px; }
+.alphaino-comments-note-bar { display: none; align-items: center; gap: 6px; min-width: 0; margin: -2px -4px 0 0; color: var(--text-muted); font-size: 12px; }
+.alphaino-comments-note-bar-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alphaino-comments-note.is-expanded > :is(.alphaino-comments-note-head, .alphaino-comments-note-body, .alphaino-comments-note-status, .alphaino-comments-note-foot) { display: none; }
+.alphaino-comments-note.is-expanded > .alphaino-comments-note-bar { display: flex; }
+.alphaino-comments-note-thread:empty { display: none; }
+.alphaino-comments-note.is-expanded .alphaino-comments-note-thread { max-height: min(60vh, 560px); margin-inline: -6px; padding-inline: 6px; overflow-y: auto; overflow-x: hidden; overscroll-behavior-y: auto; }
+.alphaino-comments-note .alphaino-discussion > .alphaino-discussion-toggle { display: none; }
+.alphaino-comments-note .alphaino-discussion-body { margin-top: 0; padding-top: 0; border-top: 0; }
+.alphaino-comments-note .alphaino-discussion-text { font-size: 13px; }
+.alphaino-comments-note-quote { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; max-height: 4.6em; overflow: hidden; color: var(--text-normal); font: 400 12.5px / 1.5 var(--font-text); }
+.alphaino-comments-note-quote > span { padding: 1px 2px; border-radius: 3px; background: rgba(var(--color-yellow-rgb), .24); box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.alphaino-comments-note-quote.is-document > span { padding: 0; background: none; color: var(--text-muted); }
+.alphaino-comments-note-quote:has(> .alphaino-comments-quote-render) { display: block; max-height: none; }
+
+/* Folded (or a narrow pane): markers at the right edge and a count chip, which opens the notes. */
+.alphaino-comments-note-marker { display: none; }
+.alphaino-comments-margin.is-compact .alphaino-comments-margin-header { display: none; }
+.alphaino-comments-margin.is-folded .alphaino-comments-margin-header { inset-inline-start: auto; inset-inline-end: var(--alphaino-comments-bar-end, 0px); width: var(--alphaino-comments-bar-width, 280px); }
+.alphaino-comments-margin:is(.is-compact, .is-folded) .alphaino-comments-note { --alphaino-comments-ink: hsl(var(--alphaino-person-hue, 45) 60% 50%); padding: 0; border: 0; background: none; box-shadow: none; }
+.alphaino-comments-margin:is(.is-compact, .is-folded) .alphaino-comments-note > :not(.alphaino-comments-note-marker) { display: none; }
+.alphaino-comments-margin:is(.is-compact, .is-folded) .alphaino-comments-note-marker { display: flex; align-items: center; justify-content: center; width: 22px; height: 18px; border-radius: 9px 9px 9px 2px; background: var(--alphaino-comments-ink); color: var(--text-on-accent, #fff); font-size: 10px; font-weight: var(--font-semibold); }
+.alphaino-comments-margin.is-folded .alphaino-comments-note.is-resolved .alphaino-comments-note-marker { opacity: .6; }
+.alphaino-comments-margin :is(input, button.alphaino-comments-margin-chip):focus-visible { outline: none; box-shadow: var(--alphaino-ui-focus, 0 0 0 2px hsla(var(--interactive-accent-hsl), .45)); }
+body .alphaino-comments-margin button.alphaino-comments-margin-chip {
+  --alphaino-comments-tint: hsla(var(--interactive-accent-hsl), .14);
+  position: absolute; inset-inline-end: 0; flex-direction: column; justify-content: center; gap: 2px; width: 24px; height: auto; min-height: 24px; padding: 5px 0; margin: 0;
+  border: 0; border-radius: 12px; background: linear-gradient(var(--alphaino-comments-tint), var(--alphaino-comments-tint)), var(--background-primary); box-shadow: none;
+  color: var(--text-accent); font: 600 11px / 1 var(--font-interface); font-variant-numeric: tabular-nums; pointer-events: auto; cursor: pointer;
+}
+body .alphaino-comments-margin button.alphaino-comments-margin-chip:hover { --alphaino-comments-tint: hsla(var(--interactive-accent-hsl), .24); }
+body .alphaino-comments-margin button.alphaino-comments-margin-chip[data-tone="orange"] { --alphaino-comments-tint: rgba(var(--color-orange-rgb), .14); color: rgb(var(--color-orange-rgb)); }
+body .alphaino-comments-margin button.alphaino-comments-margin-chip[data-tone="orange"]:hover { --alphaino-comments-tint: rgba(var(--color-orange-rgb), .24); }
+.alphaino-comments-margin-chip-icon { display: inline-flex; }
+.alphaino-comments-margin-chip-icon svg { width: 13px; height: 13px; }
+.alphaino-comments-margin-chip > span:empty { display: none; }
+.alphaino-comments-margin .alphaino-comments-margin-header { opacity: 0; transform: translateY(-4px); pointer-events: none; }
+.alphaino-comments-margin.is-header-shown .alphaino-comments-margin-header, .alphaino-comments-margin .alphaino-comments-margin-header:has(:focus-visible) { opacity: 1; transform: none; pointer-events: auto; }
+@keyframes alphaino-comments-note-in { from { opacity: 0; transform: translate(4px, var(--alphaino-comments-note-top, 0px)); } }
+@keyframes alphaino-comments-fade-in { from { opacity: 0; } }
+.alphaino-comments-margin.is-foldable:not(.is-folded) .alphaino-comments-note { animation: alphaino-comments-note-in var(--alphaino-ui-fast, 100ms) ease-out; }
+.alphaino-comments-margin.is-folded :is(.alphaino-comments-note, .alphaino-comments-margin-chip) { animation: alphaino-comments-fade-in var(--alphaino-ui-fast, 100ms) ease-out; }
+.alphaino-comments-margin .alphaino-comments-margin-header { transition: opacity var(--alphaino-ui-fast, 100ms) ease, transform var(--alphaino-ui-fast, 100ms) ease; }
+
+/* A thread (Orbit's discussion.js): every row one grid, the avatar column then the body column; replies indent one
+   column per level up to two. */
+.alphaino-discussion {
+  --alphaino-discussion-avatar: var(--alphaino-ui-avatar, 24px); --alphaino-discussion-gap: calc(var(--alphaino-ui-indent, 32px) - var(--alphaino-ui-avatar, 24px));
+  --alphaino-discussion-column: calc(var(--alphaino-discussion-avatar) + var(--alphaino-discussion-gap));
+  min-width: 0; color: var(--text-normal); font-size: 13px;
+}
+.alphaino-discussion[hidden], .alphaino-discussion [hidden] { display: none !important; }
+.alphaino-discussion-toggle { font-variant-numeric: tabular-nums; }
+.alphaino-discussion > .alphaino-discussion-toggle { display: flex; margin-inline-start: auto; }
+.alphaino-discussion-toggle.has-draft::after { content: ""; position: absolute; top: 2px; inset-inline-end: 2px; width: 6px; height: 6px; border-radius: 50%; background: var(--interactive-accent); }
+.alphaino-discussion-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--background-modifier-border); }
+.alphaino-discussion-status { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.45; }
+.alphaino-discussion-status, .alphaino-discussion-empty { padding-inline-start: var(--alphaino-discussion-column); }
+.alphaino-discussion-empty { margin: 0; padding-block: 4px; color: var(--text-muted); font-size: 13px; line-height: 1.5; }
+body button.alphaino-discussion-fold:not(.is-link) {
+  display: grid; grid-template-columns: var(--alphaino-discussion-avatar) minmax(0, 1fr); column-gap: var(--alphaino-discussion-gap); align-items: center;
+  width: calc(100% + 6px); min-width: 0; height: auto; min-height: 30px; padding: 3px 8px 3px 6px; margin: 0 0 0 -6px;
+  border: 0; border-radius: var(--alphaino-ui-radius-s, 6px); background: transparent; box-shadow: none; color: var(--text-muted);
+  font: 500 12px / 1.35 var(--font-interface); text-align: start; cursor: pointer;
+}
+body button.alphaino-discussion-fold:not(.is-link):hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+body button.alphaino-discussion-fold:not(.is-link):focus-visible { outline: none; box-shadow: var(--alphaino-ui-focus, 0 0 0 2px hsla(var(--interactive-accent-hsl), .45)); }
+.alphaino-discussion-fold-icon { display: inline-flex; justify-self: start; color: var(--text-faint); }
+.alphaino-discussion-fold-icon > svg { display: none; }
+.alphaino-discussion-fold-icon::before {
+  content: ""; box-sizing: border-box; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); transition: transform var(--alphaino-ui-fast, 100ms) ease;
+}
+.alphaino-discussion-fold[aria-expanded="true"] .alphaino-discussion-fold-icon::before { transform: translateX(1.5px) rotate(45deg); }
+.alphaino-discussion-fold-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.alphaino-discussion-people { display: inline-flex; flex: 0 0 auto; }
+.alphaino-discussion-people > .alphaino-person { width: 20px; height: 20px; min-width: 20px; font-size: 8px; box-shadow: 0 0 0 2px var(--background-primary); }
+.alphaino-discussion-people > .alphaino-person + .alphaino-person { margin-inline-start: -3px; }
+.alphaino-discussion-fold-count { flex: 0 0 auto; color: var(--text-normal); font-weight: 600; white-space: nowrap; }
+.alphaino-discussion-excerpt { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.alphaino-discussion-fold-main > .alphaino-discussion-time { flex: 0 0 auto; }
+.alphaino-discussion-fold.is-link { align-self: flex-start; margin-block: 3px; margin-inline-start: var(--alphaino-discussion-column); }
+.alphaino-discussion-thread { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.alphaino-discussion-comment {
+  position: relative; display: grid; grid-template-columns: var(--alphaino-discussion-avatar) minmax(0, 1fr); column-gap: var(--alphaino-discussion-gap);
+  align-items: start; min-width: 0; padding: 6px 0; overflow-wrap: anywhere;
+  margin-inline-start: calc(var(--discussion-depth, 0) * var(--alphaino-discussion-column));
+}
+.alphaino-discussion-comment > :not(.alphaino-discussion-avatar) { grid-column: 2; }
+.alphaino-discussion-comment.is-reply::before {
+  content: ""; position: absolute; inset-block: -2px; inset-inline-start: calc(var(--alphaino-discussion-avatar) / 2 - 1px - var(--alphaino-discussion-column));
+  width: 2px; border-radius: 1px; background: var(--background-modifier-border);
+}
+.alphaino-discussion-comment.is-peek { margin-inline-start: 0; }
+.alphaino-discussion-comment.is-peek::before { display: none; }
+.alphaino-discussion-avatar { display: flex; justify-content: center; min-width: 0; }
+.alphaino-discussion-avatar > .alphaino-person { width: var(--alphaino-discussion-avatar); height: var(--alphaino-discussion-avatar); min-width: var(--alphaino-discussion-avatar); font-size: 9px; }
+.alphaino-discussion-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.alphaino-discussion-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; min-width: 0; min-height: var(--alphaino-discussion-avatar); line-height: 20px; }
+.alphaino-discussion-author-name { overflow: hidden; color: var(--text-normal); font-weight: 600; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.alphaino-discussion :is(.alphaino-discussion-time, .alphaino-discussion-edited, .alphaino-discussion-reply-to) { color: var(--text-faint); font-size: 12px; white-space: nowrap; }
+.alphaino-discussion-reply-to { display: none; }
+.alphaino-discussion-comment:is(.is-deep, .is-peek) .alphaino-discussion-reply-to { display: inline; }
+.alphaino-discussion-meta > .alphaino-discussion-badge { height: 18px; padding: 0 7px; font-size: 11px; }
+.alphaino-discussion-text { --alphaino-ui-clamp-height: 9.6em; }
+.alphaino-discussion-text .alphaino-comment-render > :first-child { margin-top: 0; }
+.alphaino-discussion-text .alphaino-comment-render > :last-child { margin-bottom: 0; }
+.alphaino-discussion :is(pre, table, .math-block) { max-width: 100%; overflow: auto; }
+body button.alphaino-discussion-more-text { align-self: flex-start; margin-top: 0; }
+.alphaino-discussion-ghost {
+  display: block; box-sizing: border-box; width: var(--alphaino-discussion-avatar); height: var(--alphaino-discussion-avatar); border-radius: 50%;
+  background: var(--background-modifier-border); box-shadow: inset 0 0 0 1px var(--background-modifier-border-hover);
+}
+.alphaino-discussion-meta.alphaino-discussion-deleted { gap: 0 6px; color: var(--text-muted); font-size: 12.5px; }
+.alphaino-discussion-separator { color: var(--text-faint); }
+.alphaino-discussion-confirm {
+  display: flex; flex-direction: column; gap: 4px; margin-top: 6px; padding: 10px 12px;
+  border: 1px solid rgba(var(--color-red-rgb), .3); border-radius: var(--alphaino-ui-radius-s, 6px); background: rgba(var(--color-red-rgb), .06);
+}
+.alphaino-discussion-confirm-title { margin: 0; color: var(--text-normal); font: 600 13px / 1.45 var(--font-interface); }
+.alphaino-discussion-confirm-text { margin: 0; color: var(--text-muted); font-size: 12.5px; line-height: 1.5; }
+.alphaino-discussion-confirm > .alphaino-discussion-submit { margin-top: 4px; }
+.alphaino-discussion-reactions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.alphaino-discussion-reaction { font-variant-numeric: tabular-nums; }
+.alphaino-discussion-actions {
+  position: absolute; top: 3px; inset-inline-end: 0; z-index: 2; display: flex; align-items: center; gap: 1px; padding: 2px;
+  border: 1px solid var(--background-modifier-border); border-radius: 8px; background: var(--background-primary); box-shadow: var(--shadow-s);
+  opacity: 0; pointer-events: none; transition: opacity var(--alphaino-ui-feedback, 80ms) ease;
+}
+.alphaino-discussion-comment:hover > .alphaino-discussion-actions, .alphaino-discussion-actions:focus-within { opacity: 1; pointer-events: auto; }
+@media (hover: none) { .alphaino-discussion-actions { position: static; justify-self: start; margin-top: 2px; border: 0; background: transparent; box-shadow: none; opacity: 1; pointer-events: auto; } }
+body button.alphaino-ui-btn.alphaino-discussion-replies {
+  display: grid; grid-template-columns: var(--alphaino-discussion-avatar) auto; column-gap: var(--alphaino-discussion-gap); align-items: center; justify-items: start;
+  align-self: flex-start; min-height: 24px; margin-inline-start: var(--alphaino-discussion-column);
+}
+body .alphaino-discussion button.alphaino-ui-btn.alphaino-discussion-start {
+  display: grid; grid-template-columns: var(--alphaino-discussion-avatar) auto; column-gap: var(--alphaino-discussion-gap); justify-content: start; align-items: center;
+  align-self: flex-start; height: 28px; padding: 0 10px 0 4px; margin: 2px 0 0 -4px; border: 0;
+}
+.alphaino-discussion-start-icon {
+  display: inline-flex; align-items: center; justify-content: center; width: var(--alphaino-discussion-avatar); height: var(--alphaino-discussion-avatar);
+  border-radius: 50%; background: var(--background-modifier-hover); color: var(--text-muted);
+}
+body .alphaino-discussion button.alphaino-ui-btn.alphaino-discussion-start:hover .alphaino-discussion-start-icon { color: var(--text-normal); }
+.alphaino-discussion-editor { display: grid; grid-template-columns: var(--alphaino-discussion-avatar) minmax(0, 1fr); column-gap: var(--alphaino-discussion-gap); align-items: start; min-width: 0; margin-top: 4px; }
+.alphaino-discussion-editor > .alphaino-discussion-avatar { padding-top: 6px; }
+.alphaino-discussion-editor-main { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.alphaino-discussion-main > .alphaino-discussion-editor { margin-top: 8px; }
+.alphaino-discussion-context { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; color: var(--text-muted); font-size: 12px; }
+.alphaino-discussion-submit { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.alphaino-discussion-hint { margin-inline-end: auto; color: var(--text-faint); font-size: 11.5px; }
+.alphaino-discussion-error { margin: 0; color: var(--text-error); font-size: 12px; line-height: 1.45; }
+.alphaino-discussion-edit { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.alphaino-discussion :is(input):focus-visible { outline: 2px solid var(--interactive-accent); outline-offset: 1px; }
+.alphaino-discussion button:disabled { opacity: .5; cursor: not-allowed; }
+.alphaino-live-editor-preview .alphaino-comment-render > :first-child { margin-top: 0; }
+.alphaino-live-editor-preview .alphaino-comment-render > :last-child { margin-bottom: 0; }
+/* AlphainO: src/comments/ui/discussion.ts writes Show more as the kit's "more" control and a link-style fold ("Show
+   all N comments") as a bare button; Orbit makes both kit link buttons (`orbit-ui-btn mod-link`, the fold also
+   `mod-small`), so they are drawn as those (accent text, underlined when pointed at). */
+body button.alphaino-ui-more.alphaino-discussion-more-text {
+  height: auto; padding: 0; margin: 0; border: 0; border-radius: 3px; background: none; box-shadow: none;
+  color: var(--text-accent); font: 500 13px / 1.4 var(--font-interface); white-space: nowrap;
+}
+body button.alphaino-discussion-fold.is-link:not(.alphaino-ui-btn) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; width: auto; height: auto; min-width: 0; padding: 0;
+  border: 0; border-radius: 3px; background: none; box-shadow: none; color: var(--text-accent);
+  font: 500 12px / 1.4 var(--font-interface); white-space: nowrap; cursor: pointer; -webkit-user-select: none; user-select: none;
+}
+body :is(button.alphaino-ui-more.alphaino-discussion-more-text, button.alphaino-discussion-fold.is-link:not(.alphaino-ui-btn)):hover { background: none; text-decoration: underline; text-underline-offset: 2px; }
+body :is(button.alphaino-ui-more.alphaino-discussion-more-text, button.alphaino-discussion-fold.is-link:not(.alphaino-ui-btn)):focus-visible { outline: 2px solid var(--alphaino-ui-focus-color); outline-offset: 1px; box-shadow: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .alphaino-discussion-actions, .alphaino-comments-passage, .alphaino-discussion-fold-icon::before { transition: none; }
+  .cm-content .alphaino-comment-underline.is-flash { animation: none; background-color: rgba(var(--color-yellow-rgb), .4); }
+  .cm-content .alphaino-comment-point.is-flash { animation: none; box-shadow: 0 0 0 3px rgba(var(--color-yellow-rgb), .65); }
+  .alphaino-comment-reading-line.is-flash { animation: none; box-shadow: 0 0 0 3px rgba(var(--color-yellow-rgb), .5); }
+}

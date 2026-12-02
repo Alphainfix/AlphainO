@@ -14,6 +14,7 @@
 import { VENDORS } from '@beaver/agent-llm/vendors';
 import { customProviderId } from '@beaver/agent-llm/customEndpoints';
 import { DEFAULT_ZOTERO_PORT } from './zotero/client';
+import { DEFAULT_PERMISSIONS, normalizePermissions, type PermissionSettings } from './permissions/policy';
 
 export interface AlphainOSettings {
     /** The model layer's settings, by the keys it reads. */
@@ -30,12 +31,9 @@ export interface AlphainOSettings {
      * `Agent` folder, `.alphaino` otherwise.
      */
     dataFolder: string;
-    /**
-     * Whether the chat has been put in the right sidebar once. It is placed
-     * there on the first run so its tab (the panda) shows next to Backlinks
-     * and Outline; a user who closes it is not overruled later.
-     */
-    chatPlaced: boolean;
+    // Whether the chat and the comments were put in the right sidebar is kept per computer, in local storage
+    // (main.ts, placeViewsOnce), not here: this file syncs with the vault. data.json from before 11-29 may still
+    // carry `chatPlaced`; it is dropped on the next save.
     /**
      * Whether the chat may search the Zotero library through AlphainZ's MCP
      * server. It costs nothing while Zotero is closed: the tools are then
@@ -44,6 +42,12 @@ export interface AlphainOSettings {
     zoteroEnabled: boolean;
     /** The port of Zotero's local HTTP server, where AlphainZ serves its MCP endpoint. */
     zoteroPort: number;
+    /**
+     * What AlphainO may change in the vault and how each change is approved (Settings → Permissions). Kept with the
+     * vault: it is the vault's rule on every computer. A new install starts at Manual; data.json from before 11-30
+     * (which has none) keeps working as it did, Full access.
+     */
+    permissions: PermissionSettings;
 }
 
 /** AlphainZ's defaults for the keys the model layer reads (addon/prefs.js). */
@@ -72,15 +76,21 @@ export const PREF_DEFAULTS: Readonly<Record<string, unknown>> = {
     vaultImageIndex: false,
     // How much of an answer's working steps the chat shows: expanded, collapsed or answer (AlphainZ's key and default).
     streamDisplay: 'collapsed',
+    // Long chats (Settings → Long conversations), AlphainZ's keys and defaults: summarize old exchanges once a chat
+    // has more than 10 or its requests pass 80k tokens, and shorten old tool detail.
+    contextCompactionEnabled: true,
+    contextCompactionThreshold: 80000,
+    contextCompactionAfterRuns: 10,
+    contextPruneOldToolDetail: true,
 };
 
 export const DEFAULT_SETTINGS: AlphainOSettings = {
     prefs: {},
     keySecrets: {},
     dataFolder: '',
-    chatPlaced: false,
     zoteroEnabled: true,
     zoteroPort: DEFAULT_ZOTERO_PORT,
+    permissions: DEFAULT_PERMISSIONS,
 };
 
 /** A TCP port number, or null. */
@@ -103,10 +113,96 @@ export function normalizeSettings(raw: unknown): AlphainOSettings {
         prefs,
         keySecrets,
         dataFolder: typeof data.dataFolder === 'string' ? data.dataFolder : '',
-        chatPlaced: data.chatPlaced === true,
         zoteroEnabled: data.zoteroEnabled !== false,
         zoteroPort: validPort(data.zoteroPort) ?? DEFAULT_ZOTERO_PORT,
+        permissions: normalizePermissions(data.permissions, raw !== null && typeof raw === 'object'),
     };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** For each setting, whether a value read from data.json can stand for it at all. */
+const READABLE: Record<keyof AlphainOSettings, (value: unknown) => boolean> = {
+    prefs: isRecord,
+    keySecrets: isRecord,
+    dataFolder: (value) => typeof value === 'string',
+    zoteroEnabled: (value) => typeof value === 'boolean',
+    zoteroPort: (value) => validPort(value) !== null,
+    permissions: isRecord,
+};
+
+/** A value as JSON with every object's keys in order, to compare two settings whatever order they were written in. */
+function canonical(value: unknown): string {
+    return (
+        JSON.stringify(value, (_key, inner: unknown) =>
+            isRecord(inner) ? Object.fromEntries(Object.entries(inner).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : inner,
+        ) ?? 'undefined'
+    );
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+    return canonical(a) === canonical(b);
+}
+
+/** A copy of the settings, as data.json holds them once they are saved (the `base` of withSyncedSettings). */
+export function settingsSnapshot(settings: AlphainOSettings): AlphainOSettings {
+    return JSON.parse(JSON.stringify(settings)) as AlphainOSettings;
+}
+
+/** The settings that are a set of separate entries, each taken from the file on its own. */
+const BY_ENTRY: ReadonlySet<keyof AlphainOSettings> = new Set(['prefs', 'keySecrets']);
+
+/**
+ * This computer's settings with a data.json written on another computer laid over them (the vault synced it).
+ * `base` is what this computer last read from the file or wrote to it. A setting changed here since then (its save
+ * still waiting) keeps this computer's value, and so does one the file lacks or holds in a form that cannot be read:
+ * an older AlphainO writes no `permissions`, and that must not reset the level chosen here. Every other setting
+ * takes the file's; each model setting (`prefs`) and each key's secret name (`keySecrets`) is weighed on its own.
+ * Returns the settings now, whether they differ from `current`, and the new base; null when the file cannot be read
+ * at all (half-synced): nothing changes then.
+ */
+export function withSyncedSettings(
+    current: AlphainOSettings,
+    base: AlphainOSettings,
+    raw: unknown,
+): { settings: AlphainOSettings; changed: boolean; base: AlphainOSettings } | null {
+    if (!isRecord(raw)) return null;
+    const synced = normalizeSettings(raw);
+    const settings: Record<string, unknown> = { ...current };
+    const nextBase: Record<string, unknown> = { ...base };
+    for (const key of Object.keys(READABLE) as Array<keyof AlphainOSettings>) {
+        if (!READABLE[key](raw[key])) continue;
+        nextBase[key] = synced[key];
+        if (!BY_ENTRY.has(key)) {
+            if (sameValue(current[key], base[key])) settings[key] = synced[key];
+            continue;
+        }
+        const here = current[key] as Record<string, unknown>;
+        const before = base[key] as Record<string, unknown>;
+        const there = synced[key] as Record<string, unknown>;
+        const merged: Record<string, unknown> = { ...here };
+        for (const name of new Set([...Object.keys(here), ...Object.keys(before), ...Object.keys(there)])) {
+            if (!sameValue(here[name], before[name])) continue;
+            if (Object.prototype.hasOwnProperty.call(there, name)) merged[name] = there[name];
+            else delete merged[name];
+        }
+        settings[key] = merged;
+    }
+    return { settings: settings as unknown as AlphainOSettings, changed: !sameValue(settings, current), base: nextBase as unknown as AlphainOSettings };
+}
+
+/**
+ * The settings read when the plugin starts. Without `permissions` in data.json, a computer that never had them reads
+ * the file as before (an install from before they existed: Full access; no data.json, a new install: Manual). A
+ * computer that had them keeps its own (`kept`, from its local storage): their absence then means an older AlphainO on
+ * another computer saved the file without them. `restored` says the file should get them back.
+ */
+export function startupSettings(raw: unknown, kept: unknown): { settings: AlphainOSettings; restored: boolean } {
+    const settings = normalizeSettings(raw);
+    if ((isRecord(raw) && isRecord(raw.permissions)) || !isRecord(kept)) return { settings, restored: false };
+    return { settings: { ...settings, permissions: normalizePermissions(kept, false) }, restored: true };
 }
 
 /** The part of Obsidian's secret storage the settings use. */

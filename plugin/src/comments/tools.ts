@@ -14,8 +14,8 @@ import { linkTarget, wikilink } from '../search/paths';
 import { EXCLUDED_NOTE_ERROR, locateNote } from '../tools/vaultTools';
 import { isExcludedPath } from '../search/paths';
 import { captureAnchor, normalized, resolveAnchor, type AnchorResolution } from './anchor';
-import type { CommentActor, CommentRecord, CommentThread } from './journal';
-import { CommentError, type CommentStore } from './store';
+import { isCommentId, type CommentActor, type CommentRecord, type CommentThread } from './journal';
+import { CommentError, isLive, type CommentStore } from './store';
 
 export const COMMENT_TOOL_NAMES = ['get_comments', 'find_comments', 'add_comment', 'reply_to_comment', 'resolve_comment'] as const;
 /** The tools that change something: their cards are their own output (see the loop's `writeTools`). */
@@ -43,7 +43,7 @@ export function commentToolSchemas(): ToolSchema[] {
         {
             name: 'find_comments',
             description:
-                "Search comment threads across the whole vault: by words in the comments or in the commented passage, by who wrote them, and by whether they are resolved. This is how you find what the user has flagged in their notes.",
+                "Search comment threads across the whole vault: by words in the comments or in the commented passage, by who wrote them, and by whether they are resolved. A thread can be the user’s, AlphainO’s or Claude’s, and each result says who wrote it.",
             parameters: {
                 type: 'object',
                 properties: {
@@ -118,6 +118,15 @@ function clip(value: string, max = QUOTE_CHARS): string {
     return value.length > max ? `${value.slice(0, max)}…` : value;
 }
 
+/**
+ * The id a change card gave the comment it makes (`new_comment_id`, set by the permission gate when the card is
+ * proposed, not by the model): the card applied here and on another computer then makes one comment, and the check
+ * before Apply finds exactly that one. Anything else gets a new id.
+ */
+function cardCommentId(args: Record<string, unknown>): string | undefined {
+    return isCommentId(args.new_comment_id) ? args.new_comment_id : undefined;
+}
+
 /** The note a request names, or the note open in the editor; never one in an excluded folder. */
 function noteFor(app: App, request: string, excluded: readonly string[]): { file: TFile } | { error: string; did_you_mean?: string[] } {
     if (!request) {
@@ -136,17 +145,21 @@ function where(place: AnchorResolution, kind: string): Record<string, unknown> {
     return { status: place.exact ? 'attached' : 'moved', line: place.line + 1 };
 }
 
-function commentRow(record: CommentRecord) {
+function commentRow(record: CommentRecord, store: CommentStore) {
+    const edits = record.history.slice(1).filter((event) => Object.prototype.hasOwnProperty.call(event.patch, 'text'));
+    // The user's like or dislike of a comment (Orbit's reactions), so the assistant knows how its comments landed.
+    const reactions = store.reactions(record.id, 'user');
     return {
         comment_id: record.id,
         author: record.owner,
         text: record.deleted ? '(deleted)' : record.text,
         at: record.createdAt,
-        ...(record.updatedAt !== record.createdAt ? { edited_at: record.updatedAt } : {}),
+        ...(edits.length > 0 ? { edited_at: edits[edits.length - 1].at } : {}),
+        ...(reactions.like || reactions.dislike ? { reactions: { like: reactions.like, dislike: reactions.dislike } } : {}),
     };
 }
 
-async function describeThread(app: App, thread: CommentThread, noteText: string | null): Promise<Record<string, unknown>> {
+async function describeThread(app: App, store: CommentStore, thread: CommentThread, noteText: string | null): Promise<Record<string, unknown>> {
     const anchor = thread.root.anchor;
     if (!anchor) return {};
     const place = noteText !== null ? resolveAnchor(anchor, noteText) : ({ status: 'detached' } as AnchorResolution);
@@ -159,7 +172,7 @@ async function describeThread(app: App, thread: CommentThread, noteText: string 
         ...where(place, anchor.kind),
         ...(anchor.kind === 'range' ? { quote: clip(current || anchor.quote) } : {}),
         ...(anchor.kind === 'range' && current && current !== anchor.quote ? { quote_when_commented: clip(anchor.quote) } : {}),
-        comments: [thread.root, ...thread.replies].filter((record) => !record.deleted || record === thread.root).map(commentRow),
+        comments: [thread.root, ...thread.replies].filter((record) => !record.deleted || record === thread.root).map((record) => commentRow(record, store)),
     };
 }
 
@@ -176,10 +189,21 @@ async function readNote(app: App, path: string): Promise<string | null> {
 export function createCommentToolDispatcher(options: CommentToolsOptions): ToolDispatcher {
     const { app, store, actor } = options;
     const excluded = () => options.getExcludedFolders?.() ?? [];
-    /** A thread on a note in an excluded folder, which the tools leave alone. */
-    const offLimits = (threadId: string) => {
-        const path = store.thread(threadId)?.root.anchor?.path;
-        return Boolean(path && isExcludedPath(path, excluded()));
+    /**
+     * Why a thread is left alone, or null: its note is in an excluded folder; every comment in it was deleted (the
+     * list no longer shows it, and a reply would bring it back); or its note is no longer in the vault (the list shows
+     * a note's threads, so nobody would see the reply or resolution, and the list itself takes none there).
+     */
+    const offLimits = (threadId: string): { error: string } | null => {
+        const thread = store.thread(threadId);
+        // No such thread: the store says so.
+        if (!thread) return null;
+        const path = thread.root.anchor?.path ?? '';
+        if (path && isExcludedPath(path, excluded())) return { error: EXCLUDED_NOTE_ERROR };
+        if (!isLive(thread)) return { error: 'This thread was deleted.' };
+        const file = path ? app.vault.getAbstractFileByPath(path) : null;
+        if (!file || !('extension' in file)) return { error: 'This thread is unavailable: its note no longer exists.' };
+        return null;
     };
     return async (name, args) => {
         try {
@@ -193,7 +217,7 @@ export function createCommentToolDispatcher(options: CommentToolsOptions): ToolD
                         .threadsOn(note.file.path)
                         .filter((thread) => args.include_resolved === true || !thread.root.resolved)
                         .filter((thread) => !thread.root.deleted || thread.replies.some((reply) => !reply.deleted));
-                    const described = await Promise.all(threads.map((thread) => describeThread(app, thread, noteText)));
+                    const described = await Promise.all(threads.map((thread) => describeThread(app, store, thread, noteText)));
                     described.sort((a, b) => Number(a.line ?? 0) - Number(b.line ?? 0));
                     return { note_id: linkTarget(note.file.path), link: wikilink(note.file.path), total: described.length, threads: described };
                 }
@@ -204,15 +228,19 @@ export function createCommentToolDispatcher(options: CommentToolsOptions): ToolD
                     const matches = store.threads().filter((thread) => {
                         if (!thread.root.anchor) return false;
                         if (isExcludedPath(thread.root.anchor.path, excluded())) return false;
+                        // As in get_comments and the list: a thread whose every comment was deleted is gone.
+                        if (!isLive(thread)) return false;
                         if (args.include_resolved !== true && thread.root.resolved) return false;
                         if (author && thread.root.owner !== author) return false;
                         if (!needle) return true;
-                        const haystack = [thread.root.anchor.quote, thread.root.text, ...thread.replies.map((reply) => reply.text)].join('\n').toLowerCase();
+                        // Deleted comments are not searched: their text is gone for the user too.
+                        const said = [thread.root, ...thread.replies].filter((record) => !record.deleted).map((record) => record.text);
+                        const haystack = [thread.root.anchor.quote, ...said].join('\n').toLowerCase();
                         return haystack.includes(needle);
                     });
                     const newest = matches.sort((a, b) => b.root.updatedAt.localeCompare(a.root.updatedAt)).slice(0, limit);
                     const described = [];
-                    for (const thread of newest) described.push(await describeThread(app, thread, await readNote(app, thread.root.anchor?.path ?? '')));
+                    for (const thread of newest) described.push(await describeThread(app, store, thread, await readNote(app, thread.root.anchor?.path ?? '')));
                     return { total_count: matches.length, threads: described };
                 }
                 case 'add_comment': {
@@ -239,16 +267,18 @@ export function createCommentToolDispatcher(options: CommentToolsOptions): ToolD
                         to = from + quote.length;
                     }
                     const anchor = captureAnchor(note.file.path, raw, { from, to });
-                    const thread = await store.addThread({ actor, anchor, text: comment });
+                    const thread = await store.addThread({ actor, anchor, text: comment, id: cardCommentId(args) });
                     return { ok: true, thread_id: thread.root.id, link: wikilink(note.file.path), line: anchor.kind === 'range' ? body.slice(0, from).split('\n').length : null };
                 }
                 case 'reply_to_comment': {
-                    if (offLimits(text(args.thread_id))) return { error: EXCLUDED_NOTE_ERROR };
-                    const reply = await store.reply({ actor, threadId: text(args.thread_id), text: text(args.text) });
+                    const refused = offLimits(text(args.thread_id));
+                    if (refused) return refused;
+                    const reply = await store.reply({ actor, threadId: text(args.thread_id), text: text(args.text), id: cardCommentId(args) });
                     return { ok: true, thread_id: reply.documentId, comment_id: reply.id };
                 }
                 case 'resolve_comment': {
-                    if (offLimits(text(args.thread_id))) return { error: EXCLUDED_NOTE_ERROR };
+                    const refused = offLimits(text(args.thread_id));
+                    if (refused) return refused;
                     const thread = await store.setResolved({ actor, threadId: text(args.thread_id), resolved: args.resolved !== false });
                     return { ok: true, thread_id: thread.root.id, resolved: thread.root.resolved };
                 }

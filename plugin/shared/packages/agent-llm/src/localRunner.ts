@@ -138,6 +138,8 @@ export interface LocalRunOptions {
     retry?: RetryPolicy;
     /** Tools that propose or make a change; see `AgentLoopOptions.writeTools`. */
     writeTools?: readonly string[];
+    /** Result caps for particular tools; see `AgentLoopOptions.toolResultBudgets`. */
+    toolResultBudgets?: Readonly<Record<string, number>>;
 }
 
 /** The tools that embed the query; a failed embedding is warned about after them. */
@@ -402,6 +404,7 @@ export async function runLocalAgent(options: LocalRunOptions): Promise<AgentLoop
         embeddingFailureSince,
         retry,
         writeTools = [],
+        toolResultBudgets,
     } = options;
 
     const startedAt = Date.now();
@@ -655,6 +658,7 @@ export async function runLocalAgent(options: LocalRunOptions): Promise<AgentLoop
             // Each request names its conversation, for a provider that routes by it.
             sessionId: threadId,
             ...(retry ? { retry } : {}),
+            ...(toolResultBudgets ? { toolResultBudgets } : {}),
         });
     } catch (error) {
         // runAgentLoop is documented not to throw, but a terminal event is owed

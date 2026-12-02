@@ -55,9 +55,29 @@ function parseJsonObject(text: string): object | undefined {
 }
 
 /**
+ * The reason a call failed, from the tool's own error result: a JSON
+ * `{ error, … }` gives its sentence, with the other fields (`did_you_mean`,
+ * say) after it as JSON; anything else gives its text. `rewrite` puts the
+ * model's names for the tools into the sentence.
+ */
+export function callErrorMessage(result: McpCallResult, rewrite: (text: string) => string = (text) => text): string {
+    const text = result.content.filter(isText).map((part) => part.text).join('\n\n').trim();
+    const parsed = parseJsonObject(text);
+    if (parsed && !Array.isArray(parsed)) {
+        const { error, ...rest } = parsed as Record<string, unknown>;
+        if (typeof error === 'string' && error.trim()) {
+            const extra = Object.keys(rest).length > 0 ? ` ${JSON.stringify(rest)}` : '';
+            return `${rewrite(error.trim())}${extra}`;
+        }
+    }
+    return text ? rewrite(text) : 'The tool reported an error without saying why.';
+}
+
+/**
  * What the dispatcher returns for a finished tool call.
  *
- * - `isError`: `{ error: text }`.
+ * - `isError`: `{ error }`, the line `callErrorMessage` gives (the dispatcher
+ *   reports these as failed calls instead).
  * - With images: a `ToolImagesResult` carrying the text and the images small
  *   enough to send.
  * - Otherwise the text: the parsed value when it is a JSON object or array
@@ -71,7 +91,7 @@ export function convertCallResult(result: McpCallResult, options: ConvertOptions
     const limit = options.maxImageBase64Chars ?? MAX_IMAGE_BASE64_CHARS;
     const text = result.content.filter(isText).map((part) => part.text).join('\n\n');
 
-    if (result.isError) return { error: text || 'The tool reported an error without saying why.' };
+    if (result.isError) return { error: callErrorMessage(result) };
 
     const imageParts = result.content.filter((part) => part.type === 'image');
     const images: ToolImagesResult['images'] = [];

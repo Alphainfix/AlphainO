@@ -94,6 +94,12 @@ export interface AgentLoopOptions {
     onEvent?: (event: LoopEvent) => void;
     /** Cap on a single tool result fed back to the model, in characters. */
     maxToolResultChars?: number;
+    /**
+     * Caps for particular tools, by name, in characters: the client's own
+     * tools that search (a list of hits) rather than read. They take
+     * precedence over the loop's own table and the general cap.
+     */
+    toolResultBudgets?: Readonly<Record<string, number>>;
     /** How a request that failed transiently is sent again. */
     retry?: RetryPolicy;
     /**
@@ -210,7 +216,9 @@ const MAX_TOOL_RESULT_CHARS_BY_TOOL: Record<string, number> = {
     get_annotations: 20_000,
 };
 
-function toolResultBudget(name: string, fallback: number): number {
+function toolResultBudget(name: string, fallback: number, budgets?: Readonly<Record<string, number>>): number {
+    const given = budgets && Object.prototype.hasOwnProperty.call(budgets, name) ? budgets[name] : undefined;
+    if (typeof given === 'number' && Number.isFinite(given) && given > 0) return given;
     return MAX_TOOL_RESULT_CHARS_BY_TOOL[name] ?? fallback;
 }
 
@@ -490,6 +498,7 @@ export async function runAgentLoop(
         signal,
         onEvent,
         maxToolResultChars = DEFAULT_MAX_TOOL_RESULT_CHARS,
+        toolResultBudgets,
     } = options;
     const provider = withSession(options.provider, options.sessionId);
     const noFollowUpTools = new Set<string>([SUGGESTIONS_TOOL, ...(options.writeTools ?? [])]);
@@ -597,7 +606,7 @@ export async function runAgentLoop(
             }
             // Every call needs a matching result even when it fails: the next
             // request is rejected outright if any tool_call_id goes unanswered.
-            const result = await executeOne(call, dispatch, maxToolResultChars, signal);
+            const result = await executeOne(call, dispatch, maxToolResultChars, signal, toolResultBudgets);
             if (!result) return settle('cancelled');
             messages.push(result.message);
             emit({
@@ -646,6 +655,13 @@ function endsWithSuggestions(calls: Array<{ name: string }>, noFollowUpTools: Re
 /** Longest a summary line may be before it stops being a line. */
 const SUMMARY_MAX_CHARS = 120;
 
+/**
+ * Longest a picture search's line may be: room for every path of a full page
+ * of results, since a later message can embed or open a picture only by a
+ * path this line keeps.
+ */
+const IMAGE_LIST_MAX_CHARS = 600;
+
 function clip(text: string, max = 90): string {
     const flat = String(text).replace(/\s+/g, ' ').trim();
     return flat.length > max ? `${flat.slice(0, max - 1)}\u2026` : flat;
@@ -660,8 +676,9 @@ function clip(text: string, max = 90): string {
  * to something, and the record of what they agreed to said nothing.
  *
  * Everything needed is already in the result the tool returned — the sentence,
- * the page, the locator, the field names. Written for the reader, not the
- * model: the model gets the full JSON either way.
+ * the page, the locator, the field names. The model sees the full result only
+ * within the answer that called the tool: the run stores this line in its
+ * place (localRunner), so every later message reads this line alone.
  */
 export function summarizeToolResult(name: string, value: unknown): string {
     if (value === null || value === undefined) return 'done';
@@ -701,10 +718,10 @@ export function summarizeToolResult(name: string, value: unknown): string {
         const total = v.total_pages ? ` of ${v.total_pages}` : '';
         return `pages ${v.pages_returned}${total}`;
     }
-    // Pictures found by what they show: their paths (two pictures may share a name), which a later turn can use.
+    // AlphainO's search_vault_images: the pictures found, by their whole paths (two pictures may share a name).
     if (Array.isArray(v.images)) {
-        const names = v.images.map((image: any) => image?.path ?? image?.name).filter(Boolean);
-        return clip(names.length ? `${v.images.length} picture(s): ${names.join('; ')}` : `${v.images.length} picture(s)`, SUMMARY_MAX_CHARS);
+        const paths = v.images.map((image: any) => image?.path ?? image?.name).filter(Boolean);
+        return clip(paths.length ? `${v.images.length} image(s): ${paths.join('; ')}` : `${v.images.length} image(s)`, IMAGE_LIST_MAX_CHARS);
     }
     if (Array.isArray(v.matches)) return `${v.matches.length} match(es)`;
     if (Array.isArray(v.results)) return `${v.results.length} result(s)`;
@@ -730,6 +747,7 @@ async function executeOne(
     dispatch: ToolDispatcher | undefined,
     maxChars: number,
     signal: AbortSignal | undefined,
+    budgets?: Readonly<Record<string, number>>,
 ): Promise<{ message: ToolResultMessage; ok: boolean; summary: string } | null> {
     const fail = (summary: string) => ({
         message: {
@@ -779,7 +797,7 @@ async function executeOne(
                 role: 'tool',
                 toolCallId: call.id,
                 name: call.name,
-                content: serializeToolResult(value, toolResultBudget(call.name, maxChars)),
+                content: serializeToolResult(value, toolResultBudget(call.name, maxChars, budgets)),
             },
             ok: true,
             summary: summarizeToolResult(call.name, value),

@@ -325,9 +325,9 @@ describe('the embedding model and pictures', () => {
     });
 
     it('sums up a picture search by the pictures’ paths, which a later turn can still use', () => {
-        expect(summarizeToolResult('search_vault_images', { images: [{ path: 'A/fig1.png', name: 'fig1.png' }, { path: 'B/fig1.png', name: 'fig1.png' }] })).toBe('2 picture(s): A/fig1.png; B/fig1.png');
-        expect(summarizeToolResult('search_vault_images', { images: [{ name: 'cat.png' }] })).toBe('1 picture(s): cat.png');
-        expect(summarizeToolResult('search_vault_images', { images: [] })).toBe('0 picture(s)');
+        expect(summarizeToolResult('search_vault_images', { images: [{ path: 'A/fig1.png', name: 'fig1.png' }, { path: 'B/fig1.png', name: 'fig1.png' }] })).toBe('2 image(s): A/fig1.png; B/fig1.png');
+        expect(summarizeToolResult('search_vault_images', { images: [{ name: 'cat.png' }] })).toBe('1 image(s): cat.png');
+        expect(summarizeToolResult('search_vault_images', { images: [] })).toBe('0 image(s)');
     });
 });
 

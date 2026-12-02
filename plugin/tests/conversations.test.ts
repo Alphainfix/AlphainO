@@ -75,7 +75,7 @@ describe('conversation files', () => {
         expect(file.generator).toEqual({ name: 'AlphainO', version: '0.0.1' });
         expect(file.thread).toMatchObject({ id: ID, name: 'Bees', archivedAt: null, compaction: null });
         expect(file.exportedBy).toBe('device-1');
-        expect(fromFile(JSON.stringify(file))).toEqual({ ...conversation, archivedAt: null });
+        expect(fromFile(JSON.stringify(file))).toEqual({ ...conversation, archivedAt: null, compaction: null });
     });
 
     it('carry a readable transcript of the questions and answers, thinking left out', () => {
@@ -102,7 +102,7 @@ describe('ConversationStore', () => {
         expect(adapter.folders).toEqual(new Set(['Agent', 'Agent/.alphaino', 'Agent/.alphaino/conversations']));
         expect([...adapter.files.keys()]).toEqual([`Agent/.alphaino/conversations/${ID}.json`]);
         expect(await store.list()).toEqual([{ id: ID, name: 'Bees', updatedAt: conversation.updatedAt, archivedAt: null, searchText: expect.any(String), notes: [] }]);
-        expect(await store.load(ID)).toEqual({ ...conversation, archivedAt: null });
+        expect(await store.load(ID)).toEqual({ ...conversation, archivedAt: null, compaction: null });
 
         await store.remove(ID);
         expect(await store.list()).toEqual([]);
@@ -143,5 +143,15 @@ describe('ConversationStore', () => {
         await store.rename(ID, '  Honey  ');
         expect((await store.list())[0].name).toBe('Honey');
         expect((await store.load(ID))?.runs).toEqual(conversation.runs);
+    });
+
+    it('reads a chat as its file holds it once the writes already asked for are done', async () => {
+        const store = new ConversationStore(memoryAdapter(), () => '.alphaino', '0.0.1', 'device');
+        await store.save(conversation);
+        const renaming = store.rename(ID, 'Honey');
+        const read = store.current(ID);
+        expect((await read)?.name).toBe('Honey');
+        await renaming;
+        expect(await store.current('11111111-1111-4111-8111-111111111111')).toBeNull();
     });
 });

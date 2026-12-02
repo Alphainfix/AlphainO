@@ -25,6 +25,11 @@ export const MCP_PATH = '/alphainz/mcp';
 /** What a tool call reports when nothing answers on Zotero's port, or the MCP endpoint is not there. */
 export const ZOTERO_UNAVAILABLE_MESSAGE = "Zotero is not running, or AlphainZ's MCP server is turned off in its settings";
 
+/** What a tool call reports when another program answers on Zotero's port (AlphainZ's rule for AlphainO's port). */
+export function notAlphainZMessage(port: number): string {
+    return `Port ${port} is answered by another program, not AlphainZ's MCP server in Zotero. The port is set in AlphainO's settings, under the Zotero library.`;
+}
+
 /** A tool call may read a long PDF, which AlphainZ allows up to 60 s. */
 const DEFAULT_CALL_TIMEOUT_MS = 120_000;
 /** Listing the tools or checking the server must not hold up a chat turn when Zotero is stuck. */
@@ -75,14 +80,17 @@ export interface AlphainZClientOptions {
 
 /**
  * Why a request to AlphainZ failed.
- * - `unavailable`: nothing listens on the port, or the MCP endpoint is not registered.
+ * - `unavailable`: nothing listens on the port, or the MCP endpoint is not registered (Zotero answers 404).
+ * - `not-alphainz`: another program answers there: Zotero answers AlphainZ's path with JSON and never redirects.
  * - `timeout`: no complete answer in time.
- * - `failed`: anything else (a dropped connection, an HTTP error, an unreadable answer, an error from the server).
+ * - `failed`: anything else (a dropped connection, an HTTP error, an answer that is not the reply, an error from the server).
  *
  * `message` is written to be shown, to the model or to the user.
  */
+export type AlphainZFailure = 'unavailable' | 'not-alphainz' | 'timeout' | 'failed';
+
 export class AlphainZError extends Error {
-    constructor(readonly kind: 'unavailable' | 'timeout' | 'failed', message: string) {
+    constructor(readonly kind: AlphainZFailure, message: string) {
         super(message);
         this.name = 'AlphainZError';
     }
@@ -120,11 +128,6 @@ function networkError(error: NodeJS.ErrnoException): AlphainZError {
     return new AlphainZError('failed', `Could not reach AlphainZ in Zotero (${error.code ?? error.message}).`);
 }
 
-/** A failed call as a tool result, the way the server reports its own failures. */
-function errorResult(message: string): McpCallResult {
-    return { content: [{ type: 'text', text: message }], isError: true };
-}
-
 /** The `result` of a tools/call answer, with anything unreadable dropped. */
 function normalizeCallResult(result: unknown): McpCallResult {
     if (!isRecord(result) || !Array.isArray(result.content)) {
@@ -137,17 +140,24 @@ function normalizeCallResult(result: unknown): McpCallResult {
 }
 
 /** The `result` of a decoded HTTP answer, or the reason it is not one. */
-function readAnswer(status: number, text: string, id: number): unknown {
+function readAnswer(status: number, text: string, id: number, port: number): unknown {
+    // Zotero's server answers a path nobody registered with 404: AlphainZ's MCP server is off.
     if (status === 404) throw new AlphainZError('unavailable', ZOTERO_UNAVAILABLE_MESSAGE);
+    // Zotero answers AlphainZ's path with JSON and never redirects: anything else is another program on the port.
+    if (status >= 300 && status < 400) throw new AlphainZError('not-alphainz', notAlphainZMessage(port));
     if (status !== 200) {
         const detail = text.trim().replace(/\s+/g, ' ').slice(0, 200);
-        throw new AlphainZError('failed', `Zotero answered HTTP ${status}${detail ? `: ${detail}` : ''}.`);
+        const answered = `HTTP ${status}${detail ? `: ${detail}` : ''}`;
+        // AlphainZ answers every POST of this client with 200 (an error too, as JSON-RPC), and refuses only a call
+        // too large to take (413): any other status is another program.
+        if (status === 413) throw new AlphainZError('failed', `Zotero answered ${answered}.`);
+        throw new AlphainZError('not-alphainz', `${notAlphainZMessage(port)} (It answered ${answered}.)`);
     }
     let message: unknown;
     try {
         message = JSON.parse(text);
     } catch {
-        throw new AlphainZError('failed', "AlphainZ's answer was not valid JSON.");
+        throw new AlphainZError('not-alphainz', notAlphainZMessage(port));
     }
     if (!isRecord(message) || message.jsonrpc !== '2.0' || message.id !== id) {
         throw new AlphainZError('failed', "AlphainZ's answer was not the JSON-RPC reply to this request.");
@@ -207,19 +217,14 @@ export class AlphainZClient {
     }
 
     /**
-     * Runs one tool. A failure of any kind (Zotero not running, a timeout, an
-     * error the server reports) comes back as a result with `isError` set and
-     * the reason as text, which is what the model should read. Only a stop
-     * rejects, with an `AbortError`.
+     * Runs one tool. An error the tool itself reports comes back as a result
+     * with `isError` set. A failure to get an answer (Zotero not running, a
+     * timeout, another program on the port, a broken answer) rejects with an
+     * `AlphainZError` that says which, and a stop with an `AbortError`.
      */
     async callTool(name: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<McpCallResult> {
-        try {
-            const result = await this.request('tools/call', { name, arguments: args }, this.timeoutMs, signal);
-            return normalizeCallResult(result);
-        } catch (error) {
-            if (error instanceof AlphainZError) return errorResult(error.message);
-            throw error;
-        }
+        const result = await this.request('tools/call', { name, arguments: args }, this.timeoutMs, signal);
+        return normalizeCallResult(result);
     }
 
     /** Ends the requests in flight and refuses new ones. Call it when the plugin unloads. */
@@ -302,7 +307,7 @@ export class AlphainZClient {
                     response.on('end', () => {
                         text += decoder.decode();
                         try {
-                            succeed(readAnswer(response.statusCode ?? 0, text, id));
+                            succeed(readAnswer(response.statusCode ?? 0, text, id, this.port));
                         } catch (error) {
                             fail(error instanceof Error ? error : new Error(String(error)));
                         }

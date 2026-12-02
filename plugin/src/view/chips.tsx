@@ -14,9 +14,10 @@ import { ChipWithListPopup, ChipWithPopup, type ChipPopupContent } from '@beaver
 import ContextMenu, { type MenuItem, type MenuPosition } from '@beaver/agent-ui/primitives/ContextMenu';
 import SearchMenu, { type SearchMenuCloseReason, type SearchMenuItem } from '@beaver/agent-ui/primitives/SearchMenu';
 import Tooltip from '@beaver/agent-ui/primitives/Tooltip';
-import { CancelIcon, DeleteIcon, FileViewIcon, Icon, NoteIcon, PictureInPictureIcon as ImageIcon, PlusSignIcon, TextAlignLeftIcon } from '@beaver/agent-ui/icons';
+import { CancelIcon, DeleteIcon, FileIcon, FileViewIcon, Icon, NoteIcon, PdfIcon, PictureInPictureIcon as ImageIcon, PlusSignIcon, TextAlignLeftIcon } from '@beaver/agent-ui/icons';
 import { t } from '../i18n';
 import type { AttachedImage, Quote } from '../agent/quote';
+import { sizeLabel, type AttachedFile } from '../files/attachments';
 import { noteTitle } from '../agent/quote';
 
 // ---------------------------------------------------------------------------
@@ -275,6 +276,70 @@ export function ImageChip(props: { image: AttachedImage; source: string; onRemov
                 <ChipButton {...contextMenuHandlers} className={disabled ? 'disabled-but-styled' : ''} disabled={disabled}>
                     {canEdit ? <ChipRemovableIcon normalIcon={icon} removeHandlers={removeHandlers} removeMenuOpen={isRemoveMenuOpen} /> : icon}
                     <span className="truncate">{image.name}</span>
+                </ChipButton>
+            </ChipWithPopup>
+            {removeMenu}
+        </>
+    );
+}
+
+/** What a file chip's card says under the name: kind, size, where it is (or that it is on another computer). */
+export function fileSubtitle(file: AttachedFile, elsewhere: boolean): string {
+    if (elsewhere) return t('This file is on another computer');
+    const kind = file.format === 'pdf'
+        ? (file.pages ? t('PDF, {count} pages', { count: file.pages }) : 'PDF')
+        : file.format === 'image' ? t('Picture') : t('Text file');
+    const where = file.kind === 'vault' ? t('in the vault') : file.kind === 'local' ? t('pasted, kept on this computer') : t('outside the vault, read where it is');
+    return [kind, sizeLabel(file.size), where].join(' · ');
+}
+
+/**
+ * A file dragged or pasted into the message box, or sent with a question (since 11-30). A file attached on another
+ * computer says so instead of failing.
+ */
+export function FileChip(props: {
+    file: AttachedFile;
+    /** The picture to show on its card, when it is one and is on this computer. */
+    source?: string;
+    elsewhere?: boolean;
+    onOpen?: () => void;
+    onRemove?: () => void;
+    onRemoveAll?: () => void;
+    disabled?: boolean;
+}) {
+    const { file, source, elsewhere = false, onOpen, onRemove, onRemoveAll, disabled } = props;
+    const canEdit = Boolean(onRemove);
+    const { isRemoveMenuOpen, contextMenuHandlers, removeHandlers, removeMenu } = useRemoveContextMenu({
+        onRemove: () => onRemove?.(),
+        onRemoveAll,
+        canEdit,
+        disabled,
+    });
+    const name = file.name || t('Pasted image');
+    const glyph = file.format === 'image' ? ImageIcon : file.format === 'pdf' ? PdfIcon : FileIcon;
+    const subtitle = fileSubtitle(file, elsewhere);
+    const popup = useMemo<ChipPopupContent>(
+        () => ({
+            icon: <Icon icon={glyph} className="scale-90 font-color-primary mt-020" />,
+            title: name,
+            subtitle: { text: subtitle },
+            media: source && !elsewhere ? <img className="alphaino-chip-image" src={source} alt={name} /> : undefined,
+        }),
+        [glyph, name, subtitle, source, elsewhere],
+    );
+    const icon = <Icon icon={glyph} className="mt-015 font-color-secondary" />;
+    return (
+        <>
+            <ChipWithPopup popup={popup} suppressed={isRemoveMenuOpen}>
+                <ChipButton
+                    {...contextMenuHandlers}
+                    className={`${disabled ? 'disabled-but-styled' : ''}${elsewhere ? ' alphaino-chip-elsewhere' : ''}`}
+                    disabled={disabled}
+                    onClick={onOpen}
+                    data-file-kind={file.kind}
+                >
+                    {canEdit ? <ChipRemovableIcon normalIcon={icon} removeHandlers={removeHandlers} removeMenuOpen={isRemoveMenuOpen} /> : icon}
+                    <span className="truncate">{name}</span>
                 </ChipButton>
             </ChipWithPopup>
             {removeMenu}

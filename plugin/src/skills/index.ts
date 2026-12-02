@@ -6,7 +6,14 @@
  * describes (https://agentskills.io/client-implementation/adding-skills-support):
  * the system prompt lists each skill's name and description, `read_skill`
  * gives the model a skill's instructions when a task calls for it, and the
- * files the instructions link (references/…) one at a time.
+ * files the instructions link (references/…) one at a time. A loaded skill is
+ * an ordinary tool result: the model has it in full for the rest of the answer
+ * that loaded it, and a run keeps only agent-llm's one-line summary of each
+ * tool result (summarizeToolResult), so a later message sees just that line.
+ * `read_skill` therefore tells the model to load a skill again when a new
+ * message needs it. The system prompt keeps the loading to tasks that use
+ * Obsidian's own syntax: the skills' descriptions, written for agents outside
+ * Obsidian, would call for one on nearly every request here.
  *
  * The connector's other skills need a shell (the Obsidian CLI, Headless,
  * Defuddle, Knap), which AlphainO does not have; plugin/skills/README.md says
@@ -117,8 +124,10 @@ export const READ_SKILL_SCHEMA: ToolSchema = {
     name: 'read_skill',
     description:
         'Load a skill from the list in the system prompt: Obsidian’s own instructions for a kind of task. Call it with the skill’s name '
-        + 'before the task, and follow what it says; it stays in the conversation, so load each skill once. With `file`, read one of the '
-        + 'files its instructions link (references/…) instead, when you need it.',
+        + 'before the task, and follow what it says. Its instructions stay with you only for the answer that loaded them: within that '
+        + 'answer, do not load it twice; in a later message an earlier load shows only as a one-line summary, so load it again when the '
+        + 'new task needs it. '
+        + 'With `file`, read one of the files its instructions link (references/…) instead, when you need it.',
     parameters: {
         type: 'object',
         properties: {
@@ -186,8 +195,12 @@ export function skillsGuidance(): string {
     if (SKILLS.length === 0) return '';
     return [
         'Skills hold Obsidian’s own instructions for its file formats, from its official connector (obsidianmd/obsidian-skills). '
-            + 'When a task matches one, such as writing into a note with `edit_note`, putting a base into a note or reading a canvas, '
-            + 'load it with `read_skill` first and follow it. A plain answer about the notes needs none. The skills:',
+            + 'Their descriptions are written for agents outside Obsidian; here every note is an Obsidian note, so go by this rule instead. '
+            + 'Load a skill with `read_skill` first and follow it when you write Obsidian’s own syntax beyond links '
+            + '(callouts, embeds, block references, properties) in an answer or with `edit_note`, when you put a base into a note, '
+            + 'or when you read a base or a canvas. '
+            + 'Answering about the notes, citing them with [[links]], showing a picture with the embed a tool gave you, '
+            + 'or editing plain prose needs none. The skills:',
         ...SKILLS.map((skill) => `- \`${skill.name}\`: ${skill.description}`),
         'Here you write Markdown, in your answers and with `edit_note`; a base goes into a note as a `base` code block, and '
             + '`read_note` reads .base and .canvas files too. You cannot create a .base or .canvas file or change one: when asked to, '

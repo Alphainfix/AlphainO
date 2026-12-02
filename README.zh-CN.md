@@ -39,7 +39,7 @@ AlphainO 会自己决定怎么找，几种方式一起用：
 
 ### 问你正在看的笔记
 
-在编辑模式或阅读视图里选中一段话，右键选 **问 AlphainO 这段** 或 **解释**；也可以在侧栏里问整篇笔记，用「@」再加几篇进来。
+在编辑模式或阅读视图里选中一段话，右键选 **问 AlphainO 这段** 或 **解释**；也可以在侧栏里问整篇笔记，用「@」再加几篇进来。PDF、文本文件和图片也可以拖进或粘贴进输入框一起问；长文件先给模型开头，模型再按页或按行往下读。
 
 ### 答案留在段落上
 
@@ -47,7 +47,13 @@ AlphainO 会自己决定怎么找，几种方式一起用：
 
 ### 改稿你来审
 
-AlphainO 改笔记时，改动直接写进笔记，撤销一次就能退回。每一处改动都有标记，带「接受」和「拒绝」：像审代码合并请求一样，可以一处一处审，也可以一次全部接受或拒绝。
+AlphainO 能改什么，在 设置 → AlphainO → 权限 里选：
+
+- **手动**（新装的默认）：每处改动先停在回答里的一张卡片上，你点「应用」才写进去。
+- **完全访问**：改动直接写进笔记，撤销一次就能退回。每一处改动都有标记，带「接受」和「拒绝」：像审代码合并请求一样，可以一处一处审，也可以一次全部接受或拒绝。
+- **只读**：什么都不改。
+
+新建笔记、改笔记、写评论也可以分开设：总是询问、总是应用，或者总是稍后审阅（改动先停在卡片上，等回答写完再审）。删掉长笔记一大段的整篇重写，总会先问你。
 
 ### 和 Zotero 里的 AlphainZ 协作
 
@@ -58,7 +64,8 @@ AlphainO 和 [AlphainZ](https://github.com/Alphainfix/AlphainZ) 是同一个助�
 
 ### 还有
 
-- **给段落写评论。** 右键就能给任意一段写评论。AlphainO 读评论时会连同对应的原文一起看，也能写评论、回复、标为已解决。评论每改一次就存一个小文件，所以在几台电脑之间同步也不会冲突。
+- **给段落写评论。** 右键就能给任意一段写评论；评论可以编辑、加表情回应，删除后 8 秒内可以撤销。评论列在侧栏里；打开 设置 → AlphainO → 在笔记中显示评论 后，还会以便签的样子显示在正文旁的页边。AlphainO 读评论时会连同对应的原文一起看，也能写评论、回复、标为已解决。评论每改一次就存一个小文件，所以在几台电脑之间同步也不会冲突。
+- **长对话。** 较早的问答会自动摘要，长对话也回答得快、花得少。对话里有一个标记，点开可以看或丢弃摘要（设置 → AlphainO → 长对话）。
 - **懂 Obsidian 自己的格式。** 内置了 Obsidian 官方 [Connector](https://obsidian.md/help/connectors) 里的 Markdown、Bases、Canvas 三个技能，任务用得上时才载入：写进笔记的双链、嵌入、callout 和属性都照 Obsidian 的写法，能用 `base` 代码块把 Bases 视图放进笔记，也读得懂库里的 `.base` 和 `.canvas` 文件。
 - **多台电脑一起用。** 对话和评论是库里的文件，跟着你的库同步（Obsidian Sync、iCloud 云盘等）；API key 只留在填它的那台电脑上。
 - **中英文界面。** 界面跟随 Obsidian 的语言。
@@ -138,12 +145,12 @@ AlphainO 本身免费，花的只是付给模型厂商的 token 费用。Alphain
 
 ## 隐私
 
-- 你的问题和回答需要的笔记内容，从你的电脑直接发给你选的模型厂商。没有 AlphainO 的服务器。
+- 你的问题、回答需要的笔记内容和你附上的文件，从你的电脑直接发给你选的模型厂商。没有 AlphainO 的服务器。
 - 打开按语义搜索时，笔记会发给嵌入模型的厂商建索引；打开按画面找图后，图片也会先缩小再发过去。
 - AlphainO 还会连你电脑上的程序：用 Ollama 时连 `127.0.0.1:11434`，连 Zotero（`127.0.0.1:23119`）是为了用 AlphainZ。MCP 服务打开后监听 `127.0.0.1:23129`，只回应本机发来的请求。
 - API key 存在你填它的那台电脑上的 Obsidian 密钥存储里。插件的设置文件会跟着库同步，里面只记每个 key 的名字。
 - 对话和评论是 `Agent/.alphaino/`（没有 Agent 文件夹时是库根目录的 `.alphaino/`）里的文件。这是隐藏文件夹，Obsidian 搜索时会跳过它。检索索引存在每台电脑上 Obsidian 自己的本地存储里。
-- 没有遥测，不用账号，运行时不下载代码。除了这份本地存储，AlphainO 只读写你库里的东西。
+- 没有遥测，不用账号，运行时不下载代码。除了这份本地存储，AlphainO 只读写你库里的东西，只有两个例外：从库外附上的文件，在你附上时从它原来的位置读，开头的文字会存进对话（所以跟着库同步）并发给模型厂商；粘贴的图片存在那台电脑上 AlphainO 自己的文件夹里（Mac 是 `~/Library/Application Support/AlphainO/pasted`，Windows 是 `%APPDATA%\AlphainO\pasted`，Linux 是 `~/.local/share/AlphainO/pasted`），30 天后删掉。
 
 ## 从源码构建
 
@@ -160,6 +167,7 @@ npm run smoke        # 在模拟的 Obsidian 里接一个假的模型服务，�
 
 ## 更新记录
 
+- **0.0.2**（2026-12-02）：评论可以编辑、加表情回应、删除；权限（只读、手动、完全访问）；把文件拖进或粘贴进对话；长对话摘要；Obsidian 的 Markdown、Bases、Canvas 技能（[yhyfhgs](https://github.com/yhyfhgs) 贡献）。
 - **0.0.1**（2026-11-26）：第一版。
 
 每一版的完整说明见[发布页](https://github.com/Alphainfix/AlphainO/releases)。
@@ -170,7 +178,7 @@ AlphainO 是自由软件，和它共用代码的 AlphainZ、Beaver 一样，使�
 
 - [AlphainZ](https://github.com/Alphainfix/AlphainZ)：模型层、对话界面和模型设置。
 - [Beaver](https://github.com/jlegewie/beaver-zotero)，Joscha Legewie：AlphainZ 所基于的插件。
-- Orbit Comments：评论的锚点和文件格式（MIT 许可，版权声明保留在 `plugin/src/comments/anchor.ts`）。
+- Orbit Comments：评论功能，包括锚点、日志、界面和样式（MIT 许可，版权声明保留在 `plugin/src/comments/anchor.ts`，也在发布的 `main.js` 和 `styles.css` 里）。
 - [Obsidian skills](https://github.com/obsidianmd/obsidian-skills)，Steph Ango：`plugin/skills/` 里的 Markdown、Bases 和 Canvas 技能（MIT 许可，许可证保留在那个文件夹里）。
 
 对比表来源：[Copilot](https://github.com/logancyang/obsidian-copilot)、[Claudian](https://github.com/YishenTu/claudian)、[Smart Connections](https://github.com/brianpetro/obsidian-smart-connections) 和 [smartconnections.app](https://smartconnections.app)、[YOLO](https://github.com/Lapis0x0/obsidian-yolo)；下载量来自 Obsidian 的 [community-plugin-stats.json](https://github.com/obsidianmd/obsidian-releases)。

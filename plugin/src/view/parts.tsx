@@ -85,6 +85,7 @@ const OWN_TOOL_LABELS: Record<string, string> = {
     edit_note: 'Editing note',
     create_note: 'Creating a note',
     read_skill: 'Loading skill',
+    read_attached_file: 'Reading attached file',
 };
 
 /** The tools that act on an answer already reached (a comment, an edit, a note): never folded away as work. */
@@ -167,6 +168,19 @@ function noteName(value: unknown): string {
     return path.slice(path.lastIndexOf('/') + 1).replace(/\.md$/i, '');
 }
 
+/** The heading a `[[Note#Heading]]` link points at, or '' (AlphainZ's label for its obsidian_ tools reads it the same way). */
+function noteHeading(value: unknown): string {
+    const raw = typeof value === 'string' ? value.trim().replace(/^\[\[|\]\]$/g, '').split('|')[0] : '';
+    const at = raw.indexOf('#');
+    return at >= 0 ? raw.slice(at + 1).trim() : '';
+}
+
+/** A line number as the model sent it (a number, or digits in a string), or ''. */
+function lineNumber(value: unknown): string {
+    const number = typeof value === 'number' ? value : typeof value === 'string' && /^\s*\d+\s*$/.test(value) ? Number(value) : Number.NaN;
+    return Number.isInteger(number) && number > 0 ? String(number) : '';
+}
+
 function short(text: string, max: number): string {
     return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
@@ -205,11 +219,26 @@ export function ownToolLabel(part: ToolCallPart): string | null {
         }
         case 'read_note': {
             const name = noteName(args.note_id ?? args.path);
-            const heading = typeof args.heading === 'string' && args.heading.trim() ? args.heading.trim() : '';
-            const lines = Number.isInteger(args.start_line) ? (Number.isInteger(args.end_line) ? `${args.start_line}–${args.end_line}` : `${args.start_line}–`) : '';
-            const where = heading ? `#${heading}` : lines ? t('lines {lines}', { lines }) : '';
+            const start = lineNumber(args.start_line);
+            const end = lineNumber(args.end_line);
+            const lines = start && end
+                ? t('lines {lines}', { lines: `${start}–${end}` })
+                : start
+                  ? t('from line {line}', { line: start })
+                  : end
+                    ? t('lines {lines}', { lines: `1–${end}` })
+                    : '';
+            // read_note goes by a heading only when no line is given, so lines win over a heading.
+            const heading = lines ? '' : (typeof args.heading === 'string' && args.heading.trim()) || noteHeading(args.note_id ?? args.path);
+            const where = lines || (heading ? `#${heading}` : '');
             if (name) return where ? t('{label}: {name}, {where}', { label, name, where }) : t('{label}: {name}', { label, name });
             return label;
+        }
+        case 'get_note_metadata': {
+            const ids: unknown[] = Array.isArray(args.note_ids) ? args.note_ids : [args.note_id];
+            const first = named(ids[0]);
+            if (!first) return label;
+            return ids.length > 1 ? `${first} +${ids.length - 1}` : first;
         }
         case 'list_notes':
             return quoted(args.folder ?? args.tag) ?? label;
@@ -230,6 +259,24 @@ export function ownToolLabel(part: ToolCallPart): string | null {
         }
         case 'resolve_comment':
             return args.resolved === false ? t('Reopening a comment') : label;
+        case 'read_attached_file': {
+            // The file is known by its id only; the step says which pages or lines.
+            const pages = typeof args.pages === 'string' || typeof args.pages === 'number' ? String(args.pages).trim().replace(/\s*[-–—]\s*/, '–') : '';
+            const start = lineNumber(args.start_line);
+            const end = lineNumber(args.end_line);
+            const where = pages
+                ? pages.includes('–')
+                    ? t('pages {pages}', { pages })
+                    : t('page {page}', { page: pages })
+                : start && end
+                  ? t('lines {lines}', { lines: `${start}–${end}` })
+                  : start
+                    ? t('from line {line}', { line: start })
+                    : end
+                      ? t('lines {lines}', { lines: `1–${end}` })
+                      : '';
+            return where ? t('{label}: {name}', { label, name: where }) : label;
+        }
         default:
             return label;
     }

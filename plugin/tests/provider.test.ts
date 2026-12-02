@@ -75,10 +75,8 @@ describe('the model layer reads AlphainO settings', () => {
         expect(prefs.get('reasoningEffort')).toBe('low');
     });
 
-    it('remembers that the chat was placed in the sidebar, and nothing else counts as placed', () => {
-        expect(normalizeSettings({}).chatPlaced).toBe(false);
-        expect(normalizeSettings({ chatPlaced: true }).chatPlaced).toBe(true);
-        expect(normalizeSettings({ chatPlaced: 'yes' }).chatPlaced).toBe(false);
+    it('keeps no sidebar placement in data.json: it syncs to other computers, and each places the views itself', () => {
+        expect('chatPlaced' in normalizeSettings({ chatPlaced: true })).toBe(false);
     });
 
     it('offers OpenCode Go, whose models need a key and think at Low at the least', () => {

@@ -8,7 +8,7 @@
 import { TFile, TFolder, normalizePath, type App } from 'obsidian';
 import type { ToolDispatcher } from '@beaver/agent-llm/agentLoop';
 import type { ToolSchema } from '@beaver/agent-llm/types';
-import { linkTarget, wikilink } from '../search/paths';
+import { isExcludedPath, linkTarget, wikilink } from '../search/paths';
 
 export const CREATE_NOTE_SCHEMA: ToolSchema = {
     name: 'create_note',
@@ -36,17 +36,36 @@ export function safeTitle(title: string): string {
         .trim();
 }
 
-export function createNoteDispatcher(app: App): ToolDispatcher {
+export interface CreateNoteOptions {
+    /**
+     * The folders left out of AlphainO (Settings → Excluded folders): the model's notes stay out of them, and whether
+     * a folder or a title exists there is not told. The user's own saves (an answer or a chat saved as a note) pass none.
+     */
+    getExcludedFolders?: () => string[];
+}
+
+/** What create_note says about a folder left out of AlphainO, before looking whether it exists. */
+const EXCLUDED_FOLDER_ERROR = 'That folder is left out of AlphainO (Settings → Excluded folders), so no note can be created in it. Name another folder.';
+
+export function createNoteDispatcher(app: App, options: CreateNoteOptions = {}): ToolDispatcher {
     return async (_name, args) => {
         const title = safeTitle(typeof args.title === 'string' ? args.title : '');
         if (!title) return { error: 'create_note needs a `title`.' };
         const content = typeof args.content === 'string' ? args.content : '';
+        const excluded = options.getExcludedFolders?.() ?? [];
         let folder = typeof args.folder === 'string' ? normalizePath(args.folder.trim()) : '';
+        if (folder && isExcludedPath(folder, excluded)) return { error: EXCLUDED_FOLDER_ERROR };
         if (folder && !(app.vault.getAbstractFileByPath(folder) instanceof TFolder)) {
             return { error: `There is no folder "${folder}" in the vault. Leave folder out to use the agent folder.` };
         }
-        if (!folder) folder = app.vault.getAbstractFileByPath('Agent') instanceof TFolder ? 'Agent' : '';
+        if (!folder) {
+            folder = app.vault.getAbstractFileByPath('Agent') instanceof TFolder ? 'Agent' : '';
+            if (folder && isExcludedPath(folder, excluded)) {
+                return { error: `The agent folder "${folder}" is left out of AlphainO (Settings → Excluded folders). Name another folder for the note.` };
+            }
+        }
         const base = folder ? `${folder}/${title}` : title;
+        if (isExcludedPath(`${base}.md`, excluded)) return { error: EXCLUDED_FOLDER_ERROR };
         let path = `${base}.md`;
         for (let n = 2; app.vault.getAbstractFileByPath(path); n += 1) path = `${base} ${n}.md`;
         const file = await app.vault.create(path, content);

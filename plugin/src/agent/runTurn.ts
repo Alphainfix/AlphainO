@@ -25,7 +25,8 @@ import { runLocalAgent } from '@beaver/agent-llm/localRunner';
 import { buildRunMessages } from '@beaver/agent-llm/runRequestToMessages';
 import type { ToolDispatcher } from '@beaver/agent-llm/agentLoop';
 import type { ChatProvider, ToolSchema } from '@beaver/agent-llm/types';
-import { imagesOf, promptForModel, promptWithContext, runsForModel, type QuestionContext } from './quote';
+import type { AttachedFile } from '../files/attachments';
+import { filesOf, imagesOf, promptForModel, promptWithContext, runsForModel, type QuestionContext } from './quote';
 
 /** A warning that came with an answer (the shared runner's warning event): what kind, and what it says. */
 export interface RunWarning {
@@ -59,6 +60,8 @@ export interface RunTurnOptions {
      * false), the question says an image was attached instead.
      */
     loadImage?: (path: string) => Promise<{ mimeType: string; base64: string } | null>;
+    /** Reads a picture among the question's attached files (`alphaino_files`, since 11-30), as `loadImage` does. */
+    loadFile?: (file: AttachedFile) => Promise<{ mimeType: string; base64: string } | null>;
     vision?: boolean;
     dispatch?: ToolDispatcher;
     /**
@@ -67,6 +70,17 @@ export interface RunTurnOptions {
      * question, and are not stored with the run.
      */
     customInstructions?: string;
+    /**
+     * The chat's rolling summary (`src/agent/compaction.ts`): sent ahead of the history in place of the exchanges
+     * up to `throughRunId`, while automatic compaction is on.
+     */
+    historySummary?: { text: string; throughRunId: string; runCount: number };
+    /**
+     * How many of the newest replayed exchanges keep their full tool detail (AlphainZ's pref
+     * `contextPruneOldToolDetail`: 2 when on, all when off). Older ones are sent with long tool inputs and results
+     * shortened.
+     */
+    keepToolDetailRuns?: number;
     signal: AbortSignal;
     onUpdate: (state: TurnState) => void;
 }
@@ -126,16 +140,23 @@ export async function runTurn(options: RunTurnOptions): Promise<TurnState> {
         priorRuns: runsForModel(options.priorRuns),
         prompt: withCustomInstructions(promptForModel(options.run.user_prompt), options.customInstructions),
         systemPrompt: options.systemPrompt,
+        ...(options.historySummary ? { historySummary: options.historySummary } : {}),
+        ...(options.keepToolDetailRuns !== undefined ? { keepToolDetailRuns: options.keepToolDetailRuns } : {}),
     });
     // The question's own images go with it as image parts (earlier questions' images are not sent again).
     const images = imagesOf(options.run.user_prompt);
+    const pictures = filesOf(options.run.user_prompt).filter((file) => file.format === 'image');
     const last = messages[messages.length - 1];
-    if (images.length > 0 && last && last.role === 'user' && typeof last.content === 'string') {
-        if (options.vision !== false && options.loadImage) {
+    if (images.length + pictures.length > 0 && last && last.role === 'user' && typeof last.content === 'string') {
+        if (options.vision !== false && (options.loadImage || options.loadFile)) {
             const parts: Array<{ type: 'image'; mimeType: string; base64: string; label?: string }> = [];
             for (const image of images) {
-                const data = await options.loadImage(image.path).catch(() => null);
+                const data = options.loadImage ? await options.loadImage(image.path).catch(() => null) : null;
                 if (data) parts.push({ type: 'image', mimeType: data.mimeType, base64: data.base64, label: image.name });
+            }
+            for (const picture of pictures) {
+                const data = options.loadFile ? await options.loadFile(picture).catch(() => null) : null;
+                if (data) parts.push({ type: 'image', mimeType: data.mimeType, base64: data.base64, label: picture.name || picture.id });
             }
             last.content = parts.length > 0 ? [{ type: 'text', text: last.content }, ...parts] : `${last.content}\n\n(The attached image could not be read.)`;
         } else {

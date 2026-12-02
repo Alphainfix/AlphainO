@@ -8,10 +8,12 @@
  * while the chat has focus). The selection is followed through a CodeMirror
  * listener in every Markdown editor: a non-empty selection is offered, and
  * collapsing it takes it away again. Clicking into the chat leaves the
- * editor's selection as it was, so it stays on offer.
+ * editor's selection as it was, so it stays on offer (and stays drawn in the
+ * note, keptSelection.ts).
  */
 import { EditorView, type ViewUpdate } from '@codemirror/view';
 import { MarkdownView, editorInfoField, type App, type TFile } from 'obsidian';
+import { fixedRange } from './keptSelection';
 import { LINE_END_ATTR, LINE_START_ATTR, findInSource, liveSectionInfo } from './readingSelection';
 
 /** A passage selected in a note, with the editor state it was selected in. */
@@ -38,6 +40,16 @@ export interface EditorContextSnapshot {
     selection: EditorSelection | null;
 }
 
+/**
+ * Where a selection made in Reading view or a PDF is in the page: the range as it was selected and the view that
+ * holds it. Such a passage is only the page's selection, so this is what draws it again once the page's selection
+ * has moved on (keptSelection.ts).
+ */
+export interface SelectionInPage {
+    range: AbstractRange;
+    container: Element;
+}
+
 /** Selections longer than this are offered cut: the model can read the rest with its tools. */
 export const MAX_SELECTION_CHARS = 20_000;
 
@@ -45,6 +57,7 @@ const SETTLE_MS = 120;
 
 export class EditorContext {
     private snapshot: EditorContextSnapshot = { note: null, selection: null };
+    private inPage: SelectionInPage | null = null;
     private readonly listeners = new Set<(snapshot: EditorContextSnapshot) => void>();
     private pending: { view: EditorView } | null = null;
     private timer: number | null = null;
@@ -60,6 +73,11 @@ export class EditorContext {
 
     get current(): EditorContextSnapshot {
         return this.snapshot;
+    }
+
+    /** Where the passage on offer is in the page, when it was selected in Reading view or a PDF; else null. */
+    get selectionInPage(): SelectionInPage | null {
+        return this.inPage;
     }
 
     subscribe(listener: (snapshot: EditorContextSnapshot) => void): () => void {
@@ -121,6 +139,7 @@ export class EditorContext {
         if (this.readingTimer !== null) window.clearTimeout(this.readingTimer);
         this.timer = null;
         this.pending = null;
+        this.inPage = null;
         this.listeners.clear();
     }
 
@@ -178,6 +197,7 @@ export class EditorContext {
             return;
         }
         const range = selection.getRangeAt(0);
+        const inPage: SelectionInPage = { range: fixedRange(range), container: preview };
         const elementOf = (node: Node) => (node instanceof Element ? node : node.parentElement);
         const clear = () => {
             if (this.snapshot.selection?.mode === 'reading' && this.snapshot.selection.path === file.path) this.set({ ...this.snapshot, selection: null });
@@ -192,11 +212,18 @@ export class EditorContext {
                 return;
             }
             const previousEmbed = this.snapshot.selection;
-            if (previousEmbed && previousEmbed.mode === 'reading' && previousEmbed.path === target.path && previousEmbed.text === text) return;
-            this.set({
-                note: this.snapshot.note ?? file.path,
-                selection: { path: target.path, text, from: -1, to: -1, fromLine: 0, toLine: 0, source: '', mode: 'reading' },
-            });
+            if (previousEmbed && previousEmbed.mode === 'reading' && previousEmbed.path === target.path && previousEmbed.text === text) {
+                // The same passage, maybe selected somewhere else on the page: drawn where it is now.
+                this.inPage = inPage;
+                return;
+            }
+            this.set(
+                {
+                    note: this.snapshot.note ?? file.path,
+                    selection: { path: target.path, text, from: -1, to: -1, fromLine: 0, toLine: 0, source: '', mode: 'reading' },
+                },
+                inPage,
+            );
             return;
         }
         const blockOf = (node: Node) => elementOf(node)?.closest(`[${LINE_START_ATTR}]`) ?? null;
@@ -219,22 +246,28 @@ export class EditorContext {
             findInSource(source, text, 0, lineCount - 1);
         const lineOf = (offset: number) => source.slice(0, offset).split('\n').length;
         const previous = this.snapshot.selection;
-        if (previous && previous.mode === 'reading' && previous.path === file.path && previous.text === text) return;
-        this.set({
-            note: this.snapshot.note ?? file.path,
-            selection: found
-                ? { path: file.path, text: source.slice(found.from, found.to), from: found.from, to: found.to, fromLine: lineOf(found.from), toLine: lineOf(found.to), source, mode: 'reading' }
-                : {
-                      path: file.path,
-                      text,
-                      from: -1,
-                      to: -1,
-                      fromLine: Number.isFinite(firstLine) ? firstLine + 1 : 1,
-                      toLine: Number.isFinite(lastLine) ? lastLine + 1 : 1,
-                      source: '',
-                      mode: 'reading',
-                  },
-        });
+        if (previous && previous.mode === 'reading' && previous.path === file.path && previous.text === text) {
+            this.inPage = inPage;
+            return;
+        }
+        this.set(
+            {
+                note: this.snapshot.note ?? file.path,
+                selection: found
+                    ? { path: file.path, text: source.slice(found.from, found.to), from: found.from, to: found.to, fromLine: lineOf(found.from), toLine: lineOf(found.to), source, mode: 'reading' }
+                    : {
+                          path: file.path,
+                          text,
+                          from: -1,
+                          to: -1,
+                          fromLine: Number.isFinite(firstLine) ? firstLine + 1 : 1,
+                          toLine: Number.isFinite(lastLine) ? lastLine + 1 : 1,
+                          source: '',
+                          mode: 'reading',
+                      },
+            },
+            inPage,
+        );
     }
 
     /**
@@ -254,20 +287,33 @@ export class EditorContext {
         }
         const pageEl = element.closest('[data-page-number]');
         const page = Number(pageEl?.getAttribute('data-page-number') ?? NaN);
+        const inPage: SelectionInPage = { range: fixedRange(selection.getRangeAt(0)), container: viewer };
         const previous = this.snapshot.selection;
-        if (previous && previous.mode === 'pdf' && previous.path === file.path && previous.text === text) return true;
-        this.set({
-            note: this.snapshot.note,
-            selection: { path: file.path, text, from: -1, to: -1, fromLine: 0, toLine: 0, source: '', mode: 'pdf', ...(Number.isFinite(page) ? { page } : {}) },
-        });
+        if (previous && previous.mode === 'pdf' && previous.path === file.path && previous.text === text) {
+            this.inPage = inPage;
+            return true;
+        }
+        this.set(
+            {
+                note: this.snapshot.note,
+                selection: { path: file.path, text, from: -1, to: -1, fromLine: 0, toLine: 0, source: '', mode: 'pdf', ...(Number.isFinite(page) ? { page } : {}) },
+            },
+            inPage,
+        );
         return true;
     }
 
-    private set(proposed: EditorContextSnapshot): void {
+    /**
+     * `inPage` goes with a new Reading view or PDF selection; left out, the one held stays with the selection it
+     * belongs to, and goes when there is none (or one from an editor).
+     */
+    private set(proposed: EditorContextSnapshot, inPage?: SelectionInPage): void {
         const next: EditorContextSnapshot = {
             note: proposed.note && this.offered(proposed.note) ? proposed.note : null,
             selection: proposed.selection && this.offered(proposed.selection.path) ? proposed.selection : null,
         };
+        if (inPage) this.inPage = inPage;
+        if (!next.selection || next.selection.mode === 'source') this.inPage = null;
         if (next.note === this.snapshot.note && next.selection === this.snapshot.selection) return;
         this.snapshot = next;
         for (const listener of this.listeners) listener(next);

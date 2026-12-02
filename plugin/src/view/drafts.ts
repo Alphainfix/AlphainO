@@ -6,22 +6,25 @@
  * back. Kept while Obsidian runs, not written to disk.
  */
 import type { AttachedImage, Quote } from '../agent/quote';
+import type { AttachedFile } from '../files/attachments';
 
 export interface ChatDraft {
     text: string;
     notes: string[];
     images: AttachedImage[];
+    /** Files dragged or pasted in (since 11-30). */
+    files?: AttachedFile[];
     /** A passage handed over to the message box ("Ask about the selection"); a live selection is not kept. */
     quote: Quote | null;
 }
 
-export const EMPTY_DRAFT: ChatDraft = Object.freeze({ text: '', notes: [], images: [], quote: null }) as ChatDraft;
+export const EMPTY_DRAFT: ChatDraft = Object.freeze({ text: '', notes: [], images: [], files: [], quote: null }) as ChatDraft;
 
 /** How many conversations' drafts are kept; the oldest goes first (AlphainZ's MAX_PARKED_DRAFTS). */
 export const MAX_PARKED_DRAFTS = 50;
 
 export function isDraftEmpty(draft: ChatDraft): boolean {
-    return !draft.text.trim() && draft.notes.length === 0 && draft.images.length === 0 && !draft.quote;
+    return !draft.text.trim() && draft.notes.length === 0 && draft.images.length === 0 && (draft.files?.length ?? 0) === 0 && !draft.quote;
 }
 
 /** The key a conversation's draft is kept under: its id once it has a question, '' for a new chat. */
@@ -36,7 +39,7 @@ export class DraftShelf {
     park(key: string, draft: ChatDraft): void {
         this.drafts.delete(key);
         if (isDraftEmpty(draft)) return;
-        this.drafts.set(key, { text: draft.text, notes: [...draft.notes], images: [...draft.images], quote: draft.quote });
+        this.drafts.set(key, { text: draft.text, notes: [...draft.notes], images: [...draft.images], ...(draft.files?.length ? { files: [...draft.files] } : {}), quote: draft.quote });
         while (this.drafts.size > MAX_PARKED_DRAFTS) {
             const oldest = this.drafts.keys().next().value;
             if (oldest === undefined) break;

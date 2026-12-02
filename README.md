@@ -51,7 +51,9 @@ AlphainO decides how to look, and combines:
 ### Ask about what you are reading
 
 Select a passage, in the editor or in Reading view, and choose **Ask AlphainO about this** or **Explain**
-from the right-click menu; or ask about the open note in the side pane, and add other notes with "@".
+from the right-click menu; or ask about the open note in the side pane, and add other notes with "@". PDFs, text
+files and pictures can be dragged or pasted into the message box too; with a long file, the model starts from the
+beginning and reads on by page or line.
 
 ### Keep the answer with the passage
 
@@ -61,8 +63,15 @@ syncs with your vault.
 
 ### Edits you review
 
-When AlphainO changes a note, the change goes in at once and one undo takes it back. Every changed span is
-marked, with **Accept** and **Reject**: like reviewing a pull request, one change at a time or all at once.
+Settings → AlphainO → Permissions decides what AlphainO may change:
+
+- **Manual** (new installs): every change waits on a card in the answer until you click **Apply**.
+- **Full access**: the change goes in at once and one undo takes it back. Every changed span is marked, with
+  **Accept** and **Reject**: like reviewing a pull request, one change at a time or all at once.
+- **Read only**: AlphainO changes nothing.
+
+New notes, note edits and comments can also be set one by one to always ask, always apply, or wait on their cards
+until the answer is done. A rewrite that removes much of a longer note always asks first.
 
 ### Working with AlphainZ in Zotero
 
@@ -79,9 +88,13 @@ they work as one:
 
 ### And more
 
-- **Comments on passages.** Comment on any passage from the right-click menu. AlphainO reads every comment
+- **Comments on passages.** Comment on any passage from the right-click menu; edit a comment, react to it, or
+  delete it with 8 seconds to undo. Comments are listed in the side pane, and once Settings → AlphainO →
+  Comments in the note is on, they also sit beside the text as notes in the margin. AlphainO reads every comment
   together with its passage, and can add, answer and resolve them. Each change to a comment is its own small
   file, so comments sync between computers without conflicts.
+- **Long conversations.** Older exchanges are summarized, so a long chat stays quick and costs less. A marker in
+  the chat shows where; click it to read or discard the summary (Settings → AlphainO → Long Conversations).
 - **Obsidian's own formats.** The Markdown, Bases and Canvas skills of Obsidian's official
   [connectors](https://obsidian.md/help/connectors) are built in, and loaded only when a task needs one: what
   AlphainO writes into a note uses wikilinks, embeds, callouts and properties the way Obsidian does, it can put a
@@ -188,8 +201,8 @@ List prices as of late November 2026. DeepSeek charges double on weekdays during
 
 ## Privacy
 
-- Your questions, and the parts of your notes they need, go from your computer straight to the model provider
-  you chose. There is no AlphainO server.
+- Your questions, the parts of your notes they need and the files you attach go from your computer straight to
+  the model provider you chose. There is no AlphainO server.
 - With search by meaning on, your notes are sent to the embedding provider to be indexed; with picture search
   on, so are your pictures, shrunk first.
 - AlphainO also talks to programs on your own computer: Ollama (`127.0.0.1:11434`) if you use it, and Zotero
@@ -200,7 +213,11 @@ List prices as of late November 2026. DeepSeek charges double on weekdays during
 - Conversations and comments are files in `Agent/.alphaino/` (or `.alphaino/` at the vault root), a hidden
   folder Obsidian leaves out of search. The search indexes stay in Obsidian's local storage on each computer.
 - No telemetry, no account, and no code downloaded while it runs. Apart from that local storage, AlphainO
-  reads and writes only inside your vault.
+  reads and writes only inside your vault, with two exceptions. A file you attach from outside the vault is read
+  where it is, when you attach it, and its opening text is saved in the chat (so it syncs with your vault) and sent
+  to the model provider. A picture you paste is kept on that computer in AlphainO's own folder
+  (`~/Library/Application Support/AlphainO/pasted` on a Mac, `%APPDATA%\AlphainO\pasted` on Windows,
+  `~/.local/share/AlphainO/pasted` on Linux) and deleted after 30 days.
 
 ## Building from source
 
@@ -218,6 +235,9 @@ skills into [`plugin/skills/`](plugin/skills/README.md).
 
 ## Changelog
 
+- **0.0.2** (2026-12-02): comments you can edit, react to and delete; permissions (Read only, Manual, Full
+  access); files dragged or pasted into the chat; summaries for long chats; Obsidian's Markdown, Bases and Canvas
+  skills, contributed by [yhyfhgs](https://github.com/yhyfhgs).
 - **0.0.1** (2026-11-26): the first version.
 
 Full notes for each version are on the [releases page](https://github.com/Alphainfix/AlphainO/releases).
@@ -229,8 +249,8 @@ AlphainZ and Beaver, whose code it shares.
 
 - [AlphainZ](https://github.com/Alphainfix/AlphainZ): the model layer, the chat and the model settings.
 - [Beaver](https://github.com/jlegewie/beaver-zotero), by Joscha Legewie: the plugin AlphainZ is based on.
-- Orbit Comments: the comment anchors and their file format (MIT; its notice is kept in
-  `plugin/src/comments/anchor.ts`).
+- Orbit Comments: the comments feature, its anchors, journal, interface and styles (MIT; its notice is kept in
+  `plugin/src/comments/anchor.ts` and in the released `main.js` and `styles.css`).
 - [Obsidian skills](https://github.com/obsidianmd/obsidian-skills), by Steph Ango: the Markdown, Bases and Canvas
   skills in `plugin/skills/` (MIT; their licence is kept there).
 

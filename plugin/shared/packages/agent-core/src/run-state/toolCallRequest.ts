@@ -186,8 +186,43 @@ export const TOOL_BASE_LABELS: Record<string, string> = {
     add_papers_to_library: msg('Adding papers to your library'),
 };
 
+/**
+ * The user's Obsidian notes, reached through AlphainO's MCP server: AlphainZ
+ * offers AlphainO's tools under this prefix, as AlphainO offers AlphainZ's
+ * under `zotero_`.
+ */
+export const OBSIDIAN_TOOL_PREFIX = 'obsidian_';
+
+/**
+ * Labels for the AlphainO tools AlphainZ offers, by AlphainO's own names. Each
+ * one says Obsidian: next to the library's tools, "note" alone reads as a
+ * Zotero note, and both sides have a `list_tags`.
+ */
+const OBSIDIAN_TOOL_LABELS: Record<string, string> = {
+    search_vault_fulltext: msg('Searching Obsidian notes'),
+    note_search_by_topic: msg('Obsidian note search'),
+    note_search_by_metadata: msg('Obsidian note search'),
+    read_note: msg('Reading an Obsidian note'),
+    search_in_note: msg('Searching in an Obsidian note'),
+    list_notes: msg('List Obsidian notes'),
+    list_folders: msg('List Obsidian folders'),
+    list_tags: msg('List Obsidian tags'),
+    get_note_metadata: msg('Obsidian note details'),
+    get_note_links: msg('Obsidian note links'),
+    get_active_note: msg('Looking at the note open in Obsidian'),
+    get_comments: msg('Reading Obsidian comments'),
+    find_comments: msg('Finding Obsidian comments'),
+};
+
+/** A tool AlphainO adds later, before this table names it. */
+const OBSIDIAN_TOOL_FALLBACK = msg('Using Obsidian notes');
+
 /** The base label for a tool, in the reader's language, or undefined for a tool the table does not name. */
 export function toolBaseLabel(toolName: string): string | undefined {
+    if (toolName.startsWith(OBSIDIAN_TOOL_PREFIX)) {
+        const own = toolName.slice(OBSIDIAN_TOOL_PREFIX.length);
+        return t(Object.prototype.hasOwnProperty.call(OBSIDIAN_TOOL_LABELS, own) ? OBSIDIAN_TOOL_LABELS[own] : OBSIDIAN_TOOL_FALLBACK);
+    }
     return Object.prototype.hasOwnProperty.call(TOOL_BASE_LABELS, toolName)
         ? t(TOOL_BASE_LABELS[toolName])
         : undefined;

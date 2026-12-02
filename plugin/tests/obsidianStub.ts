@@ -193,3 +193,25 @@ export class FakeNoteVault {
         this.emit('delete', { path: folder, name: folder.slice(folder.lastIndexOf('/') + 1), children: [] });
     }
 }
+
+// ---------------------------------------------------------------------------
+// Files on disk (src/files): the desktop adapter and Obsidian's pdf.js.
+// ---------------------------------------------------------------------------
+
+/** Obsidian's desktop adapter, reduced to the vault folder's address. */
+export class FileSystemAdapter {
+    constructor(private readonly basePath = '/vault') {}
+    getBasePath(): string {
+        return this.basePath;
+    }
+}
+
+let pdfJs: unknown = null;
+/** Obsidian's pdf.js: a test that reads PDFs hands in a stand-in with `setPdfJsForTests`. */
+export async function loadPdfJs(): Promise<any> {
+    if (!pdfJs) throw new Error('pdf.js is not loaded in this test');
+    return pdfJs;
+}
+export function setPdfJsForTests(next: unknown): void {
+    pdfJs = next;
+}

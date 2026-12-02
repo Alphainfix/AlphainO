@@ -124,4 +124,42 @@ describe('runTurn', () => {
         expect(typeof text).toBe('string');
         expect(text).toContain('cannot see images');
     });
+    it('sends a pasted or dropped picture among the attached files as an image part, read where it is kept', async () => {
+        const picture = { id: 'f0c5d1c', kind: 'local' as const, path: '/somewhere/pasted/x.png', name: '', format: 'image' as const, mimeType: 'image/png', size: 4, mtime: 1, device: 'mac' };
+        const run = newRun({
+            id: 'run-file-img',
+            threadId: 't1',
+            question: 'What does this show?',
+            model: 'fake-1',
+            providerLabel: 'Fake',
+            now: new Date('2026-11-30T23:00:00Z'),
+            context: { files: [picture] },
+        });
+        const seen: ChatRequest[] = [];
+        const asked: string[] = [];
+        await runTurn({
+            run,
+            priorRuns: [],
+            provider: scripted([], seen),
+            systemPrompt: 'You are a test.',
+            signal: new AbortController().signal,
+            onUpdate: () => {},
+            vision: true,
+            loadFile: async (file) => {
+                asked.push(file.path);
+                return { mimeType: 'image/png', base64: 'BBBB' };
+            },
+        });
+        expect(asked).toEqual(['/somewhere/pasted/x.png']);
+        const last = seen[0].messages[seen[0].messages.length - 1];
+        expect(last.content).toEqual([
+            { type: 'text', text: expect.stringContaining('Pasted picture (id f0c5d1c): a picture') },
+            { type: 'image', mimeType: 'image/png', base64: 'BBBB', label: 'f0c5d1c' },
+        ]);
+
+        // On a computer where the picture is not (loadFile finds nothing), the model is told it could not be read.
+        const elsewhere: ChatRequest[] = [];
+        await runTurn({ run, priorRuns: [], provider: scripted([], elsewhere), systemPrompt: 'x', signal: new AbortController().signal, onUpdate: () => {}, vision: true, loadFile: async () => null });
+        expect(elsewhere[0].messages[elsewhere[0].messages.length - 1].content).toContain('could not be read');
+    });
 });

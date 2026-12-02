@@ -90,9 +90,9 @@ export function summaryPrompt(place: string, sources: string): string {
     return [
         `Summarize the earlier part of this conversation between a user and a research assistant${place ? ` ${place}` : ''}.`,
         'The summary will be the ONLY memory of these exchanges in future turns, so keep every fact that a follow-up question might rely on.',
-        'Structure it as short sections: Topic; Key findings so far; Decisions and preferences the user stated; Open questions.',
+        'Structure it as short sections: Topic; Key findings so far; Decisions and preferences the user stated (only what the User said or agreed to, never an idea that only the Assistant proposed); Open questions (including any idea the Assistant proposed that the User has not taken up, marked as the assistant’s suggestion).',
         `Keep ${sources} exactly as written — they are how sources are referred to later.`,
-        'Write in the language the user wrote in. At most 250 words. Reply with the summary alone.',
+        'Write in the language the user wrote in, section headings included. At most 250 words. Reply with the summary alone.',
     ].join(' ');
 }
 

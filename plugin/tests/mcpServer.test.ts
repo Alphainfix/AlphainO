@@ -65,6 +65,18 @@ describe('the MCP server for Claude', () => {
         expect(unknown.result.protocolVersion).toBe('2026-07-28');
     });
 
+    it('answers at once with an internal error when the tools cannot be listed, rather than leaving the client to time out', async () => {
+        const port = await freePort();
+        server = new AlphainOMcpServer({ port, version: '0', tools: () => { throw new Error('not ready'); }, instructions: '' });
+        expect(await server.start()).toEqual({ state: 'running', port });
+        const asked: Array<[number, string, Record<string, unknown> | undefined]> = [[1, 'tools/list', undefined], [2, 'tools/call', { name: 'read_note', arguments: {} }]];
+        for (const [id, method, params] of asked) {
+            const reply = await post(port, { jsonrpc: '2.0', id, method, ...(params ? { params } : {}) });
+            expect(reply.status).toBe(200);
+            expect(JSON.parse(reply.body)).toEqual({ jsonrpc: '2.0', id, error: { code: -32603, message: 'AlphainO could not answer this request.' } });
+        }
+    });
+
     it('serves each request on its own, as the 2026-07-28 protocol does: tools/list and tools/call need no handshake', async () => {
         const port = await started();
         const listed = JSON.parse((await post(port, { jsonrpc: '2.0', id: 'a', method: 'tools/list' })).body);
@@ -81,6 +93,24 @@ describe('the MCP server for Claude', () => {
         expect(missing.error.code).toBe(-32602);
         expect(JSON.parse((await post(port, { jsonrpc: '2.0', id: 'e', method: 'ping' })).body).result).toEqual({});
         expect(JSON.parse((await post(port, { jsonrpc: '2.0', id: 'f', method: 'resources/list' })).body).error.code).toBe(-32601);
+    });
+
+    it('marks a writing tool that can replace text as destructive, when the tools say which', async () => {
+        const port = await freePort();
+        const editing: McpTools = {
+            ...tools,
+            schemas: [...tools.schemas, { name: 'edit_note', description: 'Edit.', parameters: { type: 'object', properties: {}, required: [] } }],
+            readOnly: (name) => name === 'read_note',
+            destructive: (name) => name === 'edit_note',
+        };
+        server = new AlphainOMcpServer({ port, version: '0.0.1', tools: () => editing, instructions: '' });
+        await server.start();
+        const listed = JSON.parse((await post(port, { jsonrpc: '2.0', id: 'a', method: 'tools/list' })).body);
+        expect(listed.result.tools.map((tool: { name: string; annotations: unknown }) => [tool.name, tool.annotations])).toEqual([
+            ['read_note', { readOnlyHint: true, destructiveHint: false, openWorldHint: false }],
+            ['add_comment', { readOnlyHint: false, destructiveHint: false, openWorldHint: false }],
+            ['edit_note', { readOnlyHint: false, destructiveHint: true, openWorldHint: false }],
+        ]);
     });
 
     it('acknowledges a notification with 202 and no body', async () => {

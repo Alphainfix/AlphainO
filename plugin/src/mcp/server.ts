@@ -34,6 +34,8 @@ export interface McpTools {
     dispatch: ToolDispatcher;
     /** Whether a tool only reads (MCP's `readOnlyHint`). */
     readOnly(name: string): boolean;
+    /** Whether a writing tool may replace or remove what is there (MCP's `destructiveHint`); none does when not given. */
+    destructive?(name: string): boolean;
 }
 
 export interface McpServerOptions {
@@ -156,7 +158,15 @@ export class AlphainOMcpServer {
         }
         // A notification (no id) is acknowledged with no body.
         if (message.id === undefined || message.id === null) return send(202);
-        const reply = await this.answer(message);
+        // A request always gets an answer: anything thrown while working it out becomes a JSON-RPC internal
+        // error, where the client would otherwise wait for its own timeout.
+        let reply: { result: unknown } | { error: { code: number; message: string } };
+        try {
+            reply = await this.answer(message);
+        } catch (error) {
+            this.options.log?.(`MCP ${String(message.method ?? 'request')} failed: ${String(error)}`);
+            reply = { error: { code: -32603, message: 'AlphainO could not answer this request.' } };
+        }
         send(200, { jsonrpc: '2.0', id: message.id, ...reply });
     }
 
@@ -187,7 +197,7 @@ export class AlphainOMcpServer {
                             inputSchema: schema.parameters,
                             annotations: {
                                 readOnlyHint: tools.readOnly(schema.name),
-                                destructiveHint: false,
+                                destructiveHint: tools.destructive?.(schema.name) ?? false,
                                 openWorldHint: false,
                             },
                         })),

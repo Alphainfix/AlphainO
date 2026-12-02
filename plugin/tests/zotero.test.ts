@@ -14,11 +14,13 @@ import {
     AlphainZError,
     DEFAULT_ZOTERO_PORT,
     ZOTERO_UNAVAILABLE_MESSAGE,
+    notAlphainZMessage,
     type McpCallResult,
     type McpTool,
 } from '../src/zotero/client';
 import { MAX_IMAGE_BASE64_CHARS, convertCallResult } from '../src/zotero/result';
 import { zoteroTools } from '../src/zotero/tools';
+import { FIRST_LOOK_WAIT_MS, zoteroForQuestion } from '../src/zotero';
 
 // ---------------------------------------------------------------------------
 // A fake of AlphainZ's MCP server, on a random port
@@ -44,6 +46,8 @@ interface Reply {
     drop?: boolean;
     /** Writes the body in two pieces, split at this byte offset. */
     splitAt?: number;
+    /** More response headers (a redirect's Location). */
+    headers?: Record<string, string>;
 }
 
 interface Fake {
@@ -105,7 +109,7 @@ async function startFake(handle: (seen: Seen) => Reply | Promise<Reply>): Promis
                 return;
             }
             const body = Buffer.from(reply.text ?? (reply.json === undefined ? '' : JSON.stringify(reply.json)), 'utf8');
-            res.writeHead(reply.status ?? 200, { 'content-type': 'application/json' });
+            res.writeHead(reply.status ?? 200, { 'content-type': 'application/json', ...(reply.headers ?? {}) });
             if (reply.splitAt !== undefined) {
                 res.write(body.subarray(0, reply.splitAt));
                 setTimeout(() => res.end(body.subarray(reply.splitAt)), 30);
@@ -370,10 +374,11 @@ describe('AlphainZClient', () => {
     });
 
     describe('when Zotero is not running', () => {
-        it('turns a refused connection into a tool result that says so, and does not throw', async () => {
+        it('rejects a call that finds nothing on the port with an AlphainZError that says so', async () => {
             const client = clientFor(await closedPort());
-            const result = await client.callTool('search_by_topic', { topic_query: 'bees' });
-            expect(result).toEqual({ content: [{ type: 'text', text: ZOTERO_UNAVAILABLE_MESSAGE }], isError: true });
+            const error = await client.callTool('search_by_topic', { topic_query: 'bees' }).catch((e: unknown) => e);
+            expect(error).toBeInstanceOf(AlphainZError);
+            expect(error).toMatchObject({ kind: 'unavailable', message: ZOTERO_UNAVAILABLE_MESSAGE });
             expect(ZOTERO_UNAVAILABLE_MESSAGE).toBe("Zotero is not running, or AlphainZ's MCP server is turned off in its settings");
         });
 
@@ -387,16 +392,15 @@ describe('AlphainZClient', () => {
         it('says the same when Zotero answers but the MCP endpoint is not registered', async () => {
             const fake = await startFake(() => ({ status: 404, text: 'No endpoint found' }));
             const client = clientFor(fake.port);
-            expect(await client.callTool('list_tags')).toMatchObject({ isError: true, content: [{ text: ZOTERO_UNAVAILABLE_MESSAGE }] });
+            await expect(client.callTool('list_tags')).rejects.toMatchObject({ kind: 'unavailable', message: ZOTERO_UNAVAILABLE_MESSAGE });
             await expect(client.listTools()).rejects.toMatchObject({ kind: 'unavailable' });
         });
     });
 
     describe('when the answer is not a normal one', () => {
-        it('reports an error the server returns as a tool result with the server’s words', async () => {
+        it('rejects a call the server answers with an error, in the server’s words', async () => {
             const fake = await startFake(alphainz());
-            const result = await clientFor(fake.port).callTool('no_such_tool', {});
-            expect(result).toEqual({ content: [{ type: 'text', text: 'Unknown tool: no_such_tool' }], isError: true });
+            await expect(clientFor(fake.port).callTool('no_such_tool', {})).rejects.toMatchObject({ kind: 'failed', message: 'Unknown tool: no_such_tool' });
         });
 
         it('rejects a listing the server answers with an error', async () => {
@@ -404,26 +408,34 @@ describe('AlphainZClient', () => {
             await expect(clientFor(fake.port).listTools()).rejects.toMatchObject({ kind: 'failed', message: 'boom' });
         });
 
-        it('names the HTTP status of any other failure', async () => {
+        it('takes any other HTTP status for another program, naming it, and a 413 for a call too large', async () => {
             const fake = await startFake(() => ({ status: 500, text: 'Internal Server Error' }));
-            const result = await clientFor(fake.port).callTool('list_tags');
-            expect(result.isError).toBe(true);
-            expect(result.content[0].text).toContain('HTTP 500');
-            expect(result.content[0].text).toContain('Internal Server Error');
+            const error = await clientFor(fake.port).callTool('list_tags').catch((e: unknown) => e);
+            expect(error).toMatchObject({ kind: 'not-alphainz' });
+            expect((error as Error).message).toBe(`${notAlphainZMessage(fake.port)} (It answered HTTP 500: Internal Server Error.)`);
+            const large = await startFake(() => ({ status: 413, text: 'Payload Too Large' }));
+            await expect(clientFor(large.port).callTool('list_tags')).rejects.toMatchObject({ kind: 'failed', message: 'Zotero answered HTTP 413: Payload Too Large.' });
         });
 
-        it('does not take an unreadable answer for a result', async () => {
+        it('does not take an unreadable answer for a result: an answer that is not JSON is another program’s', async () => {
             const notJson = await startFake(() => ({ text: '<html>proxy</html>' }));
-            expect(await clientFor(notJson.port).callTool('list_tags')).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('not valid JSON') }] });
+            await expect(clientFor(notJson.port).callTool('list_tags')).rejects.toMatchObject({ kind: 'not-alphainz', message: notAlphainZMessage(notJson.port) });
+            await expect(clientFor(notJson.port).listTools()).rejects.toMatchObject({ kind: 'not-alphainz', message: expect.stringContaining('another program') });
 
             const wrongId = await startFake(() => ({ json: { jsonrpc: '2.0', id: 999999, result: { content: [] } } }));
-            expect(await clientFor(wrongId.port).callTool('list_tags')).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('not the JSON-RPC reply') }] });
+            await expect(clientFor(wrongId.port).callTool('list_tags')).rejects.toMatchObject({ message: expect.stringContaining('not the JSON-RPC reply') });
+        });
+
+        it('takes a redirect for another program on the port and does not follow it', async () => {
+            const elsewhere = await startFake(() => ({ json: { jsonrpc: '2.0', id: 1, result: { tools: [] } } }));
+            const redirect = await startFake(() => ({ status: 302, text: '', headers: { Location: `http://127.0.0.1:${elsewhere.port}/alphainz/mcp` } }));
+            await expect(clientFor(redirect.port).listTools()).rejects.toMatchObject({ kind: 'not-alphainz', message: notAlphainZMessage(redirect.port) });
+            expect(elsewhere.seen).toHaveLength(0);
         });
 
         it('reports a connection that closes without an answer', async () => {
             const fake = await startFake(() => ({ drop: true }));
-            const result = await clientFor(fake.port).callTool('list_tags');
-            expect(result).toMatchObject({ isError: true, content: [{ text: 'Zotero closed the connection without answering.' }] });
+            await expect(clientFor(fake.port).callTool('list_tags')).rejects.toMatchObject({ kind: 'failed', message: 'Zotero closed the connection without answering.' });
         });
 
         it('wraps a result that has no content blocks as text', async () => {
@@ -445,12 +457,14 @@ describe('AlphainZClient', () => {
     });
 
     describe('timeouts and stopping', () => {
-        it('gives up on a call after its timeout and says so in the result', async () => {
+        it('gives up on a call after its timeout and says so', async () => {
             const fake = await startFake(() => ({ hang: true }));
             const started = Date.now();
-            const result = await clientFor(fake.port, { timeoutMs: 60 }).callTool('read_attachment', { attachment_id: 'u-X' });
+            await expect(clientFor(fake.port, { timeoutMs: 60 }).callTool('read_attachment', { attachment_id: 'u-X' })).rejects.toMatchObject({
+                kind: 'timeout',
+                message: 'AlphainZ did not answer within 60 ms.',
+            });
             expect(Date.now() - started).toBeLessThan(1000);
-            expect(result).toMatchObject({ isError: true, content: [{ text: 'AlphainZ did not answer within 60 ms.' }] });
             await vi.waitFor(() => expect(fake.cancelled).toBe(1));
         });
 
@@ -799,10 +813,51 @@ describe('zoteroTools', () => {
             mode = 'down';
             clock += 61_000;
             expect(await zotero.schemas()).toEqual([]);
-            // No stale listing is served in its place.
-            expect(await zotero.schemas()).toEqual([]);
+            // No stale listing is served in its place, and for 30 s nobody waits for Zotero again.
+            const asked = listings(fake).length;
             mode = 'up';
+            clock += 29_000;
+            expect(await zotero.schemas()).toEqual([]);
+            expect(listings(fake)).toHaveLength(asked);
+            clock += 1_001;
             expect((await zotero.schemas()).length).toBe(5);
+        });
+    });
+
+    describe('waiting for AlphainZ', () => {
+        it('waits only as long as asked, then keeps the listing for the next question', async () => {
+            const fake = await startFake(async (seen) => ({ ...(await alphainz()(seen)), delayMs: 400 }));
+            const zotero = zoteroTools(clientFor(fake.port));
+            const started = Date.now();
+            expect(await zotero.schemas(undefined, { waitMs: 50 })).toEqual([]);
+            expect(Date.now() - started).toBeLessThan(300);
+            await vi.waitFor(() => expect(zotero.reachable()).toBe(true), { timeout: 2000 });
+            expect((await zotero.schemas(undefined, { waitMs: 50 })).length).toBe(5);
+            expect(listings(fake)).toHaveLength(1);
+        });
+
+        it('says whether AlphainZ was reached, and asks again at once after refresh', async () => {
+            let clock = 0;
+            let down = true;
+            const up = alphainz();
+            const fake = await startFake((seen) => (down ? { drop: true } : up(seen)));
+            const zotero = zoteroTools(clientFor(fake.port), { now: () => clock });
+            expect(zotero.reachable()).toBeNull();
+            expect(await zotero.schemas()).toEqual([]);
+            expect(zotero.reachable()).toBe(false);
+            down = false;
+            // Within the 30 s it would not ask; the Check button's refresh makes it ask now.
+            expect(await zotero.schemas()).toEqual([]);
+            zotero.refresh();
+            expect((await zotero.schemas()).length).toBe(5);
+            expect(zotero.reachable()).toBe(true);
+        });
+
+        it('tells its listener how many tools each good listing offered, and survives a listener that throws', async () => {
+            const counts: number[] = [];
+            const { zotero } = await setup(LIBRARY, { onListed: (offered) => { counts.push(offered); throw new Error('listener'); } });
+            expect((await zotero.schemas()).length).toBe(5);
+            expect(counts).toEqual([5]);
         });
     });
 
@@ -860,24 +915,23 @@ describe('zoteroTools', () => {
             expect(value.text).toContain('Image 2 of 2 was left out: 701 KB is over the 700 KB limit');
         });
 
-        it('returns { error } when the server flags the result as an error', async () => {
+        it('fails the call, in the server’s words, when the server flags the result as an error', async () => {
             const tools: ToolEntry[] = [
                 { def: def('search_by_metadata', 'Search.'), run: () => ({ content: [text('Search failed: no embedding model')], isError: true }) },
             ];
             const { zotero } = await setup(tools);
-            const value = await zotero.dispatcher()('zotero_search_by_metadata', {}, { toolCallId: 'c1' });
-            expect(value).toEqual({ error: 'Search failed: no embedding model' });
+            await expect(zotero.dispatcher()('zotero_search_by_metadata', {}, { toolCallId: 'c1' })).rejects.toThrow('Search failed: no embedding model');
         });
 
-        it('returns the server’s own words for a tool it does not have', async () => {
-            const { zotero } = await setup();
-            expect(await zotero.dispatcher()('zotero_made_up', {}, { toolCallId: 'c1' })).toEqual({ error: 'Unknown tool: made_up' });
+        it('refuses a name the listing did not offer, without asking AlphainZ', async () => {
+            const { fake, zotero } = await setup();
+            await expect(zotero.dispatcher()('zotero_made_up', {}, { toolCallId: 'c1' })).rejects.toThrow('"zotero_made_up" is not one of the Zotero tools AlphainO can use.');
+            expect(callsTo(fake, 'made_up')).toHaveLength(0);
         });
 
-        it('says Zotero is not running, as a result and not a throw, when it is not', async () => {
+        it('fails the call, saying Zotero is not running, when it is not', async () => {
             const zotero = zoteroTools(clientFor(await closedPort()));
-            const value = await zotero.dispatcher()('zotero_search_by_topic', { topic_query: 'bees' }, { toolCallId: 'c1' });
-            expect(value).toEqual({ error: ZOTERO_UNAVAILABLE_MESSAGE });
+            await expect(zotero.dispatcher()('zotero_search_by_topic', { topic_query: 'bees' }, { toolCallId: 'c1' })).rejects.toThrow(ZOTERO_UNAVAILABLE_MESSAGE);
         });
 
         it('says so too when Zotero closed after the tools were listed', async () => {
@@ -885,8 +939,7 @@ describe('zoteroTools', () => {
             const zotero = zoteroTools(clientFor(fake.port));
             await zotero.schemas();
             await fake.close();
-            const value = await zotero.dispatcher()('zotero_list_tags', {}, { toolCallId: 'c1' });
-            expect(value).toEqual({ error: ZOTERO_UNAVAILABLE_MESSAGE });
+            await expect(zotero.dispatcher()('zotero_list_tags', {}, { toolCallId: 'c1' })).rejects.toThrow(ZOTERO_UNAVAILABLE_MESSAGE);
         });
 
         it('knows which names are its own, and throws for another', async () => {
@@ -921,16 +974,14 @@ describe('zoteroTools', () => {
         it('are not offered, and a call to one never reaches Zotero', async () => {
             const { fake, zotero } = await setup();
             expect((await zotero.schemas()).map((s) => s.name)).not.toContain('zotero_create_note');
-            const value = await zotero.dispatcher()('zotero_create_note', { title: 'T', content: 'C' }, { toolCallId: 'c1' });
-            expect(value).toEqual({ error: expect.stringContaining('turned off in AlphainO') });
+            await expect(zotero.dispatcher()('zotero_create_note', { title: 'T', content: 'C' }, { toolCallId: 'c1' })).rejects.toThrow('turned off in AlphainO');
             expect(callsTo(fake, 'create_note')).toHaveLength(0);
         });
 
         it('are blocked whichever way the model reaches them', async () => {
             const { fake, zotero } = await setup();
             // Before any listing was taken, the dispatcher takes one itself.
-            const value = await zotero.dispatcher()('zotero_create_note', { title: 'T', content: 'C' }, { toolCallId: 'c1' });
-            expect(value).toMatchObject({ error: expect.any(String) });
+            await expect(zotero.dispatcher()('zotero_create_note', { title: 'T', content: 'C' }, { toolCallId: 'c1' })).rejects.toThrow();
             expect(callsTo(fake, 'create_note')).toHaveLength(0);
         });
 
@@ -944,12 +995,230 @@ describe('zoteroTools', () => {
             expect((await zotero.schemas()).map((s) => s.name)).toEqual(['zotero_hinted_true']);
         });
 
+        it('stay blocked when a later listing fails: the last good one says what may be forwarded', async () => {
+            let clock = 0;
+            let down = false;
+            const up = alphainz();
+            const fake = await startFake((seen) => (down && seen.rpc.method === 'tools/list' ? { drop: true } : up(seen)));
+            const zotero = zoteroTools(clientFor(fake.port), { now: () => clock });
+            expect((await zotero.schemas()).map((s) => s.name)).not.toContain('zotero_create_note');
+            // A minute on, the listing is asked for again and fails (Zotero busy); the model calls the write tool anyway.
+            down = true;
+            clock += 61_000;
+            const dispatch = zotero.dispatcher();
+            await expect(dispatch('zotero_create_note', { title: 'T', content: 'C' }, { toolCallId: 'c1' })).rejects.toThrow('turned off in AlphainO');
+            await expect(dispatch('zotero_delete_everything', {}, { toolCallId: 'c2' })).rejects.toThrow('"zotero_delete_everything" is not one of the Zotero tools AlphainO can use.');
+            expect(callsTo(fake, 'create_note')).toHaveLength(0);
+            expect(callsTo(fake, 'delete_everything')).toHaveLength(0);
+            // A tool it did offer waits out the failed listing: for 30 s AlphainZ is not asked, and the call says why.
+            await expect(dispatch('zotero_list_tags', {}, { toolCallId: 'c3' })).rejects.toThrow('Zotero closed the connection without answering.');
+            expect(callsTo(fake, 'list_tags')).toHaveLength(0);
+            // Then it is listed again first, and goes through.
+            down = false;
+            clock += 31_000;
+            expect(await dispatch('zotero_list_tags', {}, { toolCallId: 'c4' })).toBeTruthy();
+            expect(callsTo(fake, 'list_tags')).toHaveLength(1);
+        });
+
+        it('are never forwarded before a listing has succeeded: the call says why', async () => {
+            const zotero = zoteroTools(clientFor(await closedPort()));
+            await expect(zotero.dispatcher()('zotero_create_note', { title: 'T' }, { toolCallId: 'c1' })).rejects.toThrow(ZOTERO_UNAVAILABLE_MESSAGE);
+            const junk = await startFake(() => ({ text: 'nope' }));
+            const other = zoteroTools(clientFor(junk.port));
+            await expect(other.dispatcher()('zotero_list_tags', {}, { toolCallId: 'c1' })).rejects.toThrow(notAlphainZMessage(junk.port));
+            expect(junk.seen.filter((seen) => seen.rpc.method === 'tools/call')).toHaveLength(0);
+        });
+
         it('are offered and run when asked for', async () => {
             const { fake, zotero } = await setup(LIBRARY, { includeWriteTools: true });
             expect((await zotero.schemas()).map((s) => s.name)).toContain('zotero_create_note');
             expect(await zotero.dispatcher()('zotero_create_note', { title: 'T', content: 'C' }, { toolCallId: 'c1' })).toBe('Created.');
             expect(callsTo(fake, 'create_note')).toHaveLength(1);
         });
+    });
+});
+
+describe('zoteroForQuestion (AlphainZ’s obsidianForQuestion, the other way round)', () => {
+    it('offers nothing and says nothing while the setting is off, and a zotero_ call made anyway says so', async () => {
+        const question = await zoteroForQuestion(null, true);
+        expect(question).toMatchObject({ schemas: [], library: 'off' });
+        expect(question.owns('zotero_search_by_topic')).toBe(true);
+        expect(question.owns('read_note')).toBe(false);
+        await expect(question.dispatch('zotero_search_by_topic', {}, { toolCallId: 'c1' })).rejects.toThrow("Using the user's Zotero library is turned off in AlphainO's settings");
+    });
+
+    it('offers the tools, with a dispatcher, when AlphainZ answers', async () => {
+        const fake = await startFake(alphainz());
+        const question = await zoteroForQuestion(zoteroTools(clientFor(fake.port)), false);
+        expect(question.library).toBe('available');
+        expect(question.schemas).toHaveLength(5);
+        expect(typeof question.dispatch).toBe('function');
+    });
+
+    it('on a computer AlphainZ never answered, waits only briefly and does not mention a library', async () => {
+        const fake = await startFake(() => ({ hang: true }));
+        const started = Date.now();
+        const question = await zoteroForQuestion(zoteroTools(clientFor(fake.port)), false);
+        expect(Date.now() - started).toBeLessThan(FIRST_LOOK_WAIT_MS + 400);
+        expect(question).toMatchObject({ schemas: [], library: 'off' });
+        // The listing is still out: a call made anyway says Zotero cannot be reached.
+        await expect(question.dispatch('zotero_list_tags', {}, { toolCallId: 'c1' })).rejects.toThrow(`${ZOTERO_UNAVAILABLE_MESSAGE}.`);
+        const closed = await zoteroForQuestion(zoteroTools(clientFor(await closedPort())), false);
+        expect(closed.library).toBe('off');
+    });
+
+    it('says the library is out of reach when AlphainZ has answered on this computer before', async () => {
+        const question = await zoteroForQuestion(zoteroTools(clientFor(await closedPort())), true);
+        expect(question).toMatchObject({ schemas: [], library: 'unavailable' });
+        await expect(question.dispatch('zotero_search_by_topic', {}, { toolCallId: 'c1' })).rejects.toThrow(ZOTERO_UNAVAILABLE_MESSAGE);
+    });
+
+    it('does not mention it when AlphainZ answers with nothing AlphainO may use', async () => {
+        const fake = await startFake(alphainz([{ def: def('create_note', 'Writes.', {}, [], WRITES), run: () => 'x' }]));
+        const question = await zoteroForQuestion(zoteroTools(clientFor(fake.port)), true);
+        expect(question.library).toBe('off');
+        await expect(question.dispatch('zotero_create_note', {}, { toolCallId: 'c1' })).rejects.toThrow('AlphainZ answers, but lists none of the tools this version of AlphainO can use.');
+    });
+});
+
+describe('when AlphainZ goes away, and what its results say (AlphainZ’s rules for AlphainO’s notes)', () => {
+    async function served(tools: ToolEntry[], reply?: (seen: Seen, up: (seen: Seen) => Promise<Reply>) => Reply | Promise<Reply> | null) {
+        const up = alphainz(tools);
+        const fake = await startFake(async (seen) => (await reply?.(seen, up)) ?? up(seen));
+        return fake;
+    }
+
+    it('after a call finds AlphainZ gone, the next calls fail at once for 30 s, then it is listed again before a call goes', async () => {
+        let clock = 0;
+        let down = false;
+        const fake = await served(LIBRARY, () => (down ? { status: 404, text: 'No endpoint found' } : null));
+        const zotero = zoteroTools(clientFor(fake.port), { now: () => clock });
+        await zotero.schemas();
+        const dispatch = zotero.dispatcher();
+        down = true;
+        await expect(dispatch('zotero_list_tags', {}, { toolCallId: 'c1' })).rejects.toThrow(ZOTERO_UNAVAILABLE_MESSAGE);
+        expect(zotero.lastFailure()).toBe(ZOTERO_UNAVAILABLE_MESSAGE);
+        const asked = fake.seen.length;
+        clock += 10_000;
+        await expect(dispatch('zotero_search_by_topic', { topic_query: 'bees' }, { toolCallId: 'c2' })).rejects.toThrow(ZOTERO_UNAVAILABLE_MESSAGE);
+        expect(fake.seen).toHaveLength(asked);
+        down = false;
+        clock += 25_000;
+        expect(await dispatch('zotero_list_tags', {}, { toolCallId: 'c3' })).toBeTruthy();
+        expect(listings(fake)).toHaveLength(2);
+        expect(callsTo(fake, 'list_tags')).toHaveLength(2);
+        expect(zotero.lastFailure()).toBeNull();
+    });
+
+    it('a call that finds another program on the port starts the wait too', async () => {
+        const other = await startFake(() => ({ text: '<html>proxy</html>' }));
+        const second = zoteroTools(clientFor(other.port));
+        await expect(second.dispatcher()('zotero_list_tags', {}, { toolCallId: 'c1' })).rejects.toThrow(notAlphainZMessage(other.port));
+        expect(second.lastFailure()).toBe(notAlphainZMessage(other.port));
+    });
+
+    it('a call that times out does not: the next call lists the tools again first, and only a failed listing starts the wait', async () => {
+        let down = false;
+        const slow = await served(LIBRARY, (seen) =>
+            down ? { status: 404, text: 'No endpoint found' } : seen.rpc.method === 'tools/call' && seen.rpc.params?.name === 'search_by_topic' ? { hang: true } : null,
+        );
+        const waiting = zoteroTools(new AlphainZClient({ port: slow.port, timeoutMs: 60 }));
+        await waiting.schemas();
+        const dispatch = waiting.dispatcher();
+        await expect(dispatch('zotero_search_by_topic', { topic_query: 'bees' }, { toolCallId: 'c1' })).rejects.toThrow('AlphainZ did not answer within 60 ms.');
+        expect(waiting.lastFailure()).toBeNull();
+        // AlphainZ still answers the rest: the listing is asked for again, then the call goes.
+        expect(await dispatch('zotero_list_tags', {}, { toolCallId: 'c2' })).toBeTruthy();
+        expect(listings(slow)).toHaveLength(2);
+        // After another time-out, AlphainZ is gone: the listing fails, and the wait starts.
+        await expect(dispatch('zotero_search_by_topic', { topic_query: 'bees' }, { toolCallId: 'c3' })).rejects.toThrow('AlphainZ did not answer within 60 ms.');
+        down = true;
+        await expect(dispatch('zotero_list_tags', {}, { toolCallId: 'c4' })).rejects.toThrow(ZOTERO_UNAVAILABLE_MESSAGE);
+        expect(waiting.lastFailure()).toBe(ZOTERO_UNAVAILABLE_MESSAGE);
+        expect(callsTo(slow, 'list_tags')).toHaveLength(1);
+    });
+
+    it('a call’s own failure does not keep AlphainZ from being asked: an error result, or a broken answer', async () => {
+        let broken = false;
+        const tools: ToolEntry[] = [
+            ...LIBRARY,
+            { def: def('search_by_metadata', 'Search.'), run: () => ({ content: [text('Search failed: no embedding model')], isError: true }) },
+        ];
+        const fake = await served(tools, (seen) => (broken && seen.rpc.method === 'tools/call' ? { status: 413, text: 'Payload Too Large' } : null));
+        const zotero = zoteroTools(clientFor(fake.port));
+        await zotero.schemas();
+        const dispatch = zotero.dispatcher();
+        await expect(dispatch('zotero_search_by_metadata', {}, { toolCallId: 'c1' })).rejects.toThrow('Search failed: no embedding model');
+        broken = true;
+        await expect(dispatch('zotero_list_tags', {}, { toolCallId: 'c2' })).rejects.toThrow('HTTP 413');
+        broken = false;
+        expect(zotero.lastFailure()).toBeNull();
+        expect(await dispatch('zotero_list_tags', {}, { toolCallId: 'c3' })).toBeTruthy();
+        expect(callsTo(fake, 'list_tags')).toHaveLength(2);
+    });
+
+    it('a successful Check forgets the failure (refresh)', async () => {
+        const zotero = zoteroTools(clientFor(await closedPort()));
+        expect(await zotero.schemas()).toEqual([]);
+        expect(zotero.lastFailure()).toBe(ZOTERO_UNAVAILABLE_MESSAGE);
+        zotero.refresh();
+        expect(zotero.lastFailure()).toBeNull();
+    });
+
+    it('names the tools as the model knows them in an error AlphainZ answers for one call', async () => {
+        const fake = await served(LIBRARY, (seen) =>
+            seen.rpc.method === 'tools/call' && seen.rpc.params?.name === 'read_attachment'
+                ? { json: { jsonrpc: '2.0', id: seen.rpc.id, error: { code: -32603, message: 'read_attachment needs an attachment_id from search_by_topic, not "search_by_topic".' } } }
+                : null,
+        );
+        const zotero = zoteroTools(clientFor(fake.port));
+        await zotero.schemas();
+        await expect(zotero.dispatcher()('zotero_read_attachment', { attachment_id: 'x' }, { toolCallId: 'c1' })).rejects.toThrow(
+            'zotero_read_attachment needs an attachment_id from zotero_search_by_topic, not "search_by_topic".',
+        );
+        expect(zotero.lastFailure()).toBeNull();
+    });
+
+    it('names AlphainZ’s tools as the model knows them in an error and in a result’s own messages, and nothing else', async () => {
+        const tools: ToolEntry[] = [
+            {
+                def: def('search_by_topic', 'Search.'),
+                run: () => ({
+                    content: [text(JSON.stringify({ error: 'No match for "read_attachment notes". Try search_by_metadata or read_attachment.', did_you_mean: ['read_attachment'] }))],
+                    isError: true,
+                }),
+            },
+            {
+                def: def('search_by_metadata', 'Search by fields.'),
+                run: () => ({
+                    items: [
+                        { title: 'About read_attachment', error: 'Call read_attachment for the text.' },
+                        { title: 'Held', zotero_uri: 'zotero://select/library/items/X', error: 'read_attachment is what the item says' },
+                    ],
+                    note: 'More pages: call read_attachment again; tags lists the tags.',
+                    search_note: 'Use search_by_topic for ideas.',
+                    summary: 'search_by_topic in a title',
+                }),
+            },
+            { def: def('read_attachment', 'Read.'), run: () => ({ error: 'No text yet for "search_by_topic hits". Find it with search_by_metadata first.' }) },
+            { def: def('tags', 'A one-word name.'), run: () => 'x' },
+        ];
+        const fake = await startFake(alphainz(tools));
+        const zotero = zoteroTools(clientFor(fake.port));
+        await zotero.schemas();
+        const dispatch = zotero.dispatcher();
+        await expect(dispatch('zotero_search_by_topic', {}, { toolCallId: 'c1' })).rejects.toThrow(
+            'No match for "read_attachment notes". Try zotero_search_by_metadata or zotero_read_attachment. {"did_you_mean":["read_attachment"]}',
+        );
+        const value = (await dispatch('zotero_search_by_metadata', {}, { toolCallId: 'c2' })) as Record<string, any>;
+        expect(value.note).toBe('More pages: call zotero_read_attachment again; tags lists the tags.');
+        expect(value.search_note).toBe('Use zotero_search_by_topic for ideas.');
+        expect(value.items[0]).toEqual({ title: 'About read_attachment', error: 'Call zotero_read_attachment for the text.' });
+        expect(value.items[1].error).toBe('read_attachment is what the item says');
+        expect(value.summary).toBe('search_by_topic in a title');
+        // AlphainZ reports a tool's own failure as a result with an error, not as an MCP error.
+        const failed = (await dispatch('zotero_read_attachment', {}, { toolCallId: 'c3' })) as Record<string, any>;
+        expect(failed.error).toBe('No text yet for "search_by_topic hits". Find it with zotero_search_by_metadata first.');
     });
 });
 
@@ -1039,7 +1308,8 @@ describe('in the agent loop', () => {
         });
         expect(outcome.reason).toBe('completed');
         const toolMessage = outcome.messages.find((message) => message.role === 'tool') as { content: string };
-        expect(JSON.parse(toolMessage.content)).toEqual({ error: ZOTERO_UNAVAILABLE_MESSAGE });
+        // A failed call, as the loop reports one: the step shows as failed, and the model reads why.
+        expect(JSON.parse(toolMessage.content)).toEqual({ error: `Tool "zotero_search_by_topic" failed: ${ZOTERO_UNAVAILABLE_MESSAGE}` });
         expect(outcome.text).toBe('Zotero is closed, so I cannot look.');
     });
 

@@ -2,10 +2,14 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ToolCallPart } from '@beaver/agent-core/agents/types';
+import type { AgentRun, ToolCallPart } from '@beaver/agent-core/agents/types';
+import type { ChatProvider, ChatRequest, StreamEvent } from '@beaver/agent-llm/types';
+import { newRun, runTurn } from '../src/agent/runTurn';
 import { buildSystemPrompt } from '../src/agent/systemPrompt';
 import { READ_SKILL_SCHEMA, SKILLS, SKILL_TOOLS, findSkill, parseSkillFile, readSkill, skillTitle, skillsGuidance } from '../src/skills';
 import { ownToolLabel, toolBaseName } from '../src/view/parts';
+import { installRuntime } from '../src/runtime';
+import { PrefStore, normalizeSettings } from '../src/settings';
 import { setLanguageForTests } from './obsidianStub';
 
 const SKILLS_FOLDER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills');
@@ -162,8 +166,83 @@ describe('the skills in the system prompt', () => {
     it('lists every skill by name and description, and says how to load one and what it comes to here', () => {
         const prompt = buildSystemPrompt({ vaultName: 'Vault', now: new Date('2026-11-27T12:00:00Z'), sections: [skillsGuidance()] });
         for (const skill of SKILLS) expect(prompt).toContain(`- \`${skill.name}\`: ${skill.description}`);
-        expect(prompt).toContain('load it with `read_skill` first');
+        // Loading is kept to Obsidian's own syntax: the skills' descriptions would call for one on nearly every request.
+        expect(prompt).toContain('Load a skill with `read_skill` first and follow it when you write Obsidian’s own syntax beyond links');
+        expect(prompt).toContain('Answering about the notes, citing them with [[links]], showing a picture with the embed a tool gave you, '
+            + 'or editing plain prose needs none.');
+        expect(prompt).not.toContain('such as writing into a note with `edit_note`');
         expect(prompt).toContain('`read_note` reads .base and .canvas files too');
         expect(prompt).toContain('You cannot create a .base or .canvas file');
+    });
+});
+
+describe('a loaded skill in later messages', () => {
+    installRuntime(new PrefStore(() => normalizeSettings({}), () => {}), false);
+
+    type Step = (emit: (event: StreamEvent) => void) => void;
+    /** A model that follows a script, one step per request, keeping what it was sent. */
+    function scripted(steps: Step[], seen: ChatRequest[]): ChatProvider {
+        let next = 0;
+        return {
+            label: 'Fake',
+            model: 'fake-1',
+            wireFormat: 'openai',
+            async stream(request: ChatRequest, onEvent: (event: StreamEvent) => void) {
+                seen.push({ ...request, messages: [...request.messages] });
+                const step = steps[next++];
+                if (step) step(onEvent);
+                else onEvent({ type: 'done', stopReason: 'end_turn', toolCalls: [] });
+            },
+        } as ChatProvider;
+    }
+    const loadBases: Step = (emit) => {
+        emit({ type: 'tool_call_start', index: 0, id: 'call-1', name: 'read_skill' });
+        emit({ type: 'done', stopReason: 'tool_calls', toolCalls: [{ index: 0, id: 'call-1', name: 'read_skill', argumentsJson: '{"name":"obsidian-bases"}' }] });
+    };
+    const answer = (words: string): Step => (emit) => {
+        emit({ type: 'text', text: words });
+        emit({ type: 'done', stopReason: 'end_turn', toolCalls: [] });
+    };
+    /** One question through the real runTurn, with nothing trimmed (Trim tool detail off). */
+    async function ask(question: string, priorRuns: AgentRun[], steps: Step[], seen: ChatRequest[]): Promise<AgentRun> {
+        const state = await runTurn({
+            run: newRun({ id: `run-${priorRuns.length + 1}`, threadId: 'c1', question, model: 'fake-1', providerLabel: 'Fake', now: new Date() }),
+            priorRuns,
+            provider: scripted(steps, seen),
+            systemPrompt: 'You are a test.',
+            tools: SKILL_TOOLS.schemas,
+            dispatch: SKILL_TOOLS.dispatch,
+            signal: new AbortController().signal,
+            onUpdate: () => {},
+            keepToolDetailRuns: Number.POSITIVE_INFINITY,
+        });
+        return state.run;
+    }
+    const toolResults = (request: ChatRequest) => request.messages.filter((message) => message.role === 'tool').map((message) => String(message.content));
+
+    it('read_skill says the instructions last for the answer that loaded them, and to load it again later', () => {
+        expect(READ_SKILL_SCHEMA.description).toContain('Its instructions stay with you only for the answer that loaded them');
+        expect(READ_SKILL_SCHEMA.description).toContain('in a later message an earlier load shows only as a one-line summary, so load it again when the new task needs it');
+        expect(READ_SKILL_SCHEMA.description).not.toContain('load each skill once');
+    });
+
+    it('is whole for the rest of that answer, and a one-line summary in the next message, even with nothing trimmed', async () => {
+        const first: ChatRequest[] = [];
+        const run1 = await ask('Make me a base of my papers', [], [loadBases, answer('Here is a base.')], first);
+        expect(first).toHaveLength(2);
+        const fed = toolResults(first[1]);
+        expect(fed).toHaveLength(1);
+        expect(fed[0]).toContain('# Obsidian Bases Skill');
+        expect(fed[0].length).toBeGreaterThan(findSkill('obsidian-bases')!.instructions.length);
+
+        const kept = run1.model_messages.flatMap((message) => (message as { parts?: Array<{ part_kind: string; content?: unknown }> }).parts ?? []).find((part) => part.part_kind === 'tool-return');
+        expect(String(kept?.content).startsWith('skill: obsidian-bases')).toBe(true);
+        expect(String(kept?.content).length).toBeLessThanOrEqual(120);
+
+        const second: ChatRequest[] = [];
+        await ask('Now show only the ones from 2024', [run1], [answer('Done.')], second);
+        const replayed = toolResults(second[0]);
+        expect(replayed).toEqual([String(kept?.content)]);
+        expect(replayed[0]).not.toContain('[trimmed]');
     });
 });

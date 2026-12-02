@@ -1,7 +1,7 @@
 /**
  * AlphainO: AlphainZ's research assistant, in Obsidian's right sidebar.
  */
-import { FileSystemAdapter, MarkdownView, Notice, Plugin, TFile, TFolder, addIcon, type Editor, type WorkspaceLeaf, type WorkspaceSplit } from 'obsidian';
+import { FileSystemAdapter, MarkdownView, Notice, Plugin, TFile, TFolder, View, addIcon, type Editor, type WorkspaceLeaf, type WorkspaceSplit } from 'obsidian';
 import { watch, type FSWatcher } from 'fs';
 import * as nodePath from 'path';
 import { PROVIDER_PRESETS, type ProviderPresetId } from '@beaver/agent-llm/openAICompatible';
@@ -13,18 +13,19 @@ import type { AttachedImage, Quote } from './agent/quote';
 import { explainPrompt } from './agent/explain';
 import { captureAnchor, normalized, resolveAnchor } from './comments/anchor';
 import { EditorContext } from './context/editorContext';
+import { KeptSelection } from './context/keptSelection';
 import { isExcludedPath } from './search/paths';
 import { LINE_END_ATTR, LINE_START_ATTR, liveSectionInfo } from './context/readingSelection';
 import { CommentStore } from './comments/store';
 import { commentToolSchemas, createCommentToolDispatcher } from './comments/tools';
 import { CommentsView, VIEW_TYPE_COMMENTS, type CommentDraft } from './comments/CommentsView';
-import { commentMarks, focusThread, refreshComments } from './comments/decorations';
+import { CommentsController } from './comments/controller';
+import { commentSettingsFrom } from './comments/ui/types';
 import type { CommentAnchor } from './comments/anchor';
-import type { StateEffect } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 import { SUGGESTIONS_TOOLS, combineToolSets, type ToolSet } from './agent/tools';
 import { SKILL_TOOLS, skillsGuidance } from './skills';
-import { AlphainZClient, zoteroTools, type ZoteroTools } from './zotero';
+import { AlphainZClient, zoteroForQuestion, zoteroTools, type ZoteroTools } from './zotero';
 import { NoteIndex } from './search';
 import { buildNoteEmbedder, isEmbeddingPreset } from './search/embedder';
 import { ImageIndex } from './search/imageIndex';
@@ -33,16 +34,23 @@ import { vaultTools } from './tools/vaultTools';
 import { createNoteMetaToolDispatcher, noteMetaToolSchemas } from './tools/noteMetaTools';
 import { CREATE_NOTE_SCHEMA, createNoteDispatcher, safeTitle } from './tools/createNote';
 import { EDIT_NOTE_SCHEMA, EDIT_STATUS_SCHEMA, EditRegistry, createEditDispatcher } from './edits/tool';
+import { WRITE_TOOL_CATEGORY, permissionGuidance } from './permissions/policy';
+import { READ_ONLY_ERROR, changeBoard, gateTools } from './permissions/gate';
+import { checkChange, snapshotChange, type CheckDeps } from './permissions/checks';
+import { cleanPasted, type AttachedFile } from './files/attachments';
+import { attachedFileTools } from './files/tool';
+import { locateNote } from './tools/vaultTools';
 import { chunkAt, jumpToChunk, reviewExtension, reviewLabels, setSettledListener, settleAll, settleChunk } from './edits/review';
 import { AlphainOMcpServer, DEFAULT_MCP_PORT, MCP_PATH, MCP_SERVER_NAME, bridgeScript, type McpTools } from './mcp/server';
-import { COMMENT_WRITE_TOOLS } from './comments/tools';
+import { isDestructiveTool, isReadOnlyTool } from './mcp/readOnly';
+import type { ThreadCompaction } from '@beaver/agent-llm/threadCompaction';
 import { validPort } from './settings';
 import { ollamaApiBaseUrl } from './agent/provider';
 import { defaultDataFolder, followRename } from './dataFolder';
 import { t } from './i18n';
 import { PANDA_ICON, PANDA_SVG } from './icon';
 import { installRuntime } from './runtime';
-import { DEFAULT_SETTINGS, PrefStore, normalizeSettings, type AlphainOSettings } from './settings';
+import { DEFAULT_SETTINGS, PrefStore, settingsSnapshot, startupSettings, withSyncedSettings, type AlphainOSettings } from './settings';
 import { AlphainOSettingTab } from './settingsTab';
 import { ConversationStore, type Conversation } from './store/conversations';
 import { DraftShelf } from './view/drafts';
@@ -51,6 +59,29 @@ import { chooseFolder } from './settings/confirm';
 import { ChatView, VIEW_TYPE_CHAT } from './view/ChatView';
 
 const DEVICE_ID_KEY = 'alphaino-device-id';
+/** Local storage key: whether AlphainZ has offered its tools on this computer. */
+const ZOTERO_SEEN_KEY = 'alphaino-zotero-seen';
+/**
+ * Local storage keys: whether the chat and the comments have been put in the right sidebar on this computer
+ * (placeViewsOnce). Not in data.json: that syncs with the vault to computers whose sidebars never had them.
+ */
+const CHAT_PLACED_KEY = 'alphaino-chat-placed';
+const COMMENTS_PLACED_KEY = 'alphaino-comments-placed';
+/** Local storage key: the vault's permissions as this computer last read or set them (settings.ts, startupSettings). */
+const PERMISSIONS_KEPT_KEY = 'alphaino-permissions';
+
+/** What AlphainO reads of a tab group (Obsidian's WorkspaceTabs, not in the public API). */
+interface TabGroup {
+    children?: WorkspaceLeaf[];
+    currentTab?: number;
+    selectTab?: (leaf: WorkspaceLeaf) => void;
+}
+
+/** The tab a tab group shows, or null. */
+function shownTab(group: TabGroup | null | undefined): WorkspaceLeaf | null {
+    if (!group || !Array.isArray(group.children) || typeof group.currentTab !== 'number') return null;
+    return group.children[group.currentTab] ?? null;
+}
 
 /** What a chat command asks of the open chat. */
 export type ChatCommand = 'new-chat' | 'history' | 'outline' | 'focus';
@@ -96,10 +127,18 @@ const VAULT_GUIDANCE = [
 /** What a question's tool sets may depend on: whether the chosen model can see pictures. */
 export interface RunContext {
     vision: boolean;
+    /** The files attached anywhere in the chat, the new question's included (read with `read_attached_file`). */
+    files?: AttachedFile[];
+    /** The chat and answer that a change waiting for approval shows its card in. */
+    place?: { threadId: string; runId: string };
 }
 
 export default class AlphainOPlugin extends Plugin {
     settings: AlphainOSettings = { ...DEFAULT_SETTINGS };
+    /** The settings as this computer last read data.json or wrote it (onExternalSettingsChange weighs changes against it). */
+    private savedSettings: AlphainOSettings = { ...DEFAULT_SETTINGS };
+    /** data.json lacked the permissions this computer had: they go back into it with the first save. */
+    private permissionsRestored = false;
     prefs!: PrefStore;
     conversations!: ConversationStore;
     private saveTimer: number | null = null;
@@ -127,10 +166,20 @@ export default class AlphainOPlugin extends Plugin {
     zotero: ZoteroTools | null = null;
     /** The note in view and the passage selected in it, for the chat's context chips. */
     editorContext!: EditorContext;
+    private keptSelection!: KeptSelection;
     /** The comment threads on the vault's notes (Orbit's journal, in the data folder). */
     comments!: CommentStore;
+    /** Orbit Comments' surfaces: threads, the margin, marks, the selection pill, the floating card, Reading view. */
+    commentsUI!: CommentsController;
     private commentsWatcher: FSWatcher | null = null;
     private commentsWatchTimer: number | null = null;
+    /** The comments folder watched, or waited for while it is not there yet (vault path); null before the first watch. */
+    private commentsWatched: string | null = null;
+    private commentsRetryTimer: number | null = null;
+    /** Whether the saved layout had AlphainO's tabs when the plugin loaded (placeViewsOnce). */
+    private tabsInLayout = { chat: false, comments: false };
+    /** Set when the plugin is turned off: nothing new starts after that. */
+    private unloaded = false;
     /** The search index of the vault's notes (keywords always, meanings with an embedding model). */
     noteIndex: NoteIndex | null = null;
     /** The vault's pictures, found by what they show (Settings → Note search → Pictures). */
@@ -145,7 +194,13 @@ export default class AlphainOPlugin extends Plugin {
     private zoteroKey = '';
 
     async onload(): Promise<void> {
-        this.settings = normalizeSettings(await this.loadData());
+        const started = startupSettings(await this.loadData(), this.keptPermissions());
+        this.settings = started.settings;
+        this.savedSettings = settingsSnapshot(this.settings);
+        this.permissionsRestored = started.restored;
+        // This computer keeps the vault's permissions as it last saw them, for a data.json saved without them.
+        this.keepPermissions();
+        this.settingsListeners.add(() => this.keepPermissions());
         // Keys live in Obsidian's secret storage from the start, so a hand-added endpoint's key is there for the first question.
         this.prefs = new PrefStore(() => this.settings, () => this.requestSave(), this.app.secretStorage);
         installRuntime(this.prefs, false);
@@ -191,9 +246,24 @@ export default class AlphainOPlugin extends Plugin {
         const edit = createEditDispatcher({ app: this.app, registry: this.edits, newId: () => crypto.randomUUID(), getExcludedFolders: () => this.excludedFolders() });
         this.toolSets.push(() => ({ schemas: [EDIT_NOTE_SCHEMA], dispatch: edit }));
         this.addReviewCommands();
+        // The comment threads come before any comment tool: a tool set keeps the store it is given.
+        this.comments = new CommentStore(this.app.vault.adapter, () => this.dataFolder());
         // Claude gets the same tools through MCP, writing comments as Claude, plus create_note.
         const claudeComments = createCommentToolDispatcher({ app: this.app, store: this.comments, actor: 'claude', getExcludedFolders: () => this.excludedFolders() });
-        const createNote = createNoteDispatcher(this.app);
+        const createNote = createNoteDispatcher(this.app, { getExcludedFolders: () => this.excludedFolders() });
+        // The chat creates notes too (since 11-30), under the permission rules like every change (src/permissions).
+        this.toolSets.push(() => ({ schemas: [CREATE_NOTE_SCHEMA], dispatch: createNote }));
+        // Files the user attached to the chat: read by pages or lines, and nothing else outside the vault (src/files).
+        this.toolSets.push((context) =>
+            context.files?.some((file) => file.format !== 'image')
+                ? attachedFileTools({ app: this.app, files: () => context.files ?? [], device: this.deviceId(), excludedFolders: () => this.excludedFolders() })
+                : null,
+        );
+        this.promptSections.push(() => permissionGuidance(this.settings.permissions));
+        this.register(() => changeBoard.clear());
+        // Pasted pictures are kept on this computer for 30 days.
+        const cleanup = window.setTimeout(() => void cleanPasted().catch(() => 0), 60_000);
+        this.register(() => window.clearTimeout(cleanup));
         this.mcpTools = () => {
             const combined = combineToolSets([
                 { schemas: vault.schemas(), dispatch: vault.dispatcher },
@@ -204,8 +274,20 @@ export default class AlphainOPlugin extends Plugin {
                 { schemas: [CREATE_NOTE_SCHEMA], dispatch: createNote },
                 { schemas: [EDIT_NOTE_SCHEMA, EDIT_STATUS_SCHEMA], dispatch: edit },
             ]);
-            const writes = new Set<string>([...COMMENT_WRITE_TOOLS, 'create_note', 'edit_note']);
-            return { schemas: combined.schemas, dispatch: combined.dispatch, readOnly: (name) => !writes.has(name) };
+            // Read only (Settings → Permissions) leaves the writing tools out over MCP too. Otherwise Claude asks the user
+            // before each one (they are marked as writing), which is the approval the other levels ask for.
+            if (this.settings.permissions.level === 'read_only') {
+                return {
+                    schemas: combined.schemas.filter((schema) => !(schema.name in WRITE_TOOL_CATEGORY)),
+                    dispatch: (name: string, args: Record<string, unknown>, context: { toolCallId: string }) =>
+                        name in WRITE_TOOL_CATEGORY ? Promise.resolve({ error: READ_ONLY_ERROR }) : combined.dispatch(name, args, context),
+                    readOnly: isReadOnlyTool,
+                    destructive: isDestructiveTool,
+                };
+            }
+            // Only the tools known to read are marked so: a tool added later counts as writing until it is listed.
+            // edit_note is marked as one that can replace text, so a client that skips asking for additive tools still asks.
+            return { schemas: combined.schemas, dispatch: combined.dispatch, readOnly: isReadOnlyTool, destructive: isDestructiveTool };
         };
         this.settingsListeners.add(() => void this.syncMcp());
         this.promptSections.push(() => VAULT_GUIDANCE);
@@ -216,33 +298,124 @@ export default class AlphainOPlugin extends Plugin {
             this.deviceId(),
         );
 
-        this.comments = new CommentStore(this.app.vault.adapter, () => this.dataFolder());
         this.toolSets.push(() => ({
             schemas: commentToolSchemas(),
             dispatch: createCommentToolDispatcher({ app: this.app, store: this.comments, actor: 'alphaino', getExcludedFolders: () => this.excludedFolders() }),
         }));
+        // Changes waiting for the user are kept with their answers in the conversation files (src/permissions): checked
+        // against the vault and made from their cards after a restart, or on another computer the vault syncs to.
+        const cardComments = createCommentToolDispatcher({ app: this.app, store: this.comments, actor: 'alphaino', getExcludedFolders: () => this.excludedFolders() });
+        const changeDeps: CheckDeps = {
+            noteText: async (noteId) => {
+                const found = locateNote(this.app, noteId, this.excludedFolders());
+                if (!('file' in found)) return null;
+                const open = this.app.workspace
+                    .getLeavesOfType('markdown')
+                    .map((leaf) => leaf.view)
+                    .find((view): view is MarkdownView => view instanceof MarkdownView && view.file?.path === found.file.path);
+                return { path: found.file.path, text: open ? open.editor.getValue() : await this.app.vault.read(found.file) };
+            },
+            fileText: async (path) => {
+                const file = this.app.vault.getAbstractFileByPath(path);
+                return file instanceof TFile ? this.app.vault.read(file) : null;
+            },
+            folderExists: (path) => this.app.vault.getAbstractFileByPath(path) instanceof TFolder,
+            activePath: () => this.app.workspace.getActiveFile()?.path ?? null,
+            comments: async () => {
+                await this.comments.load();
+                return this.comments;
+            },
+        };
+        this.register(
+            changeBoard.connect({
+                device: this.deviceId(),
+                persist: (threadId, runId, records) => this.conversations.setRunChanges(threadId, runId, records),
+                stored: (threadId, runId, id) => this.conversations.storedChange(threadId, runId, id),
+                execute: async (tool, args) => {
+                    const context = { toolCallId: `card-${crypto.randomUUID()}` };
+                    if (tool === 'create_note') return createNote(tool, args, context);
+                    if (tool === 'edit_note') return edit(tool, args, context);
+                    return cardComments(tool, args, context);
+                },
+                check: (item) => checkChange(changeDeps, item),
+                snapshot: (tool, args) => snapshotChange(changeDeps, tool, args),
+            }),
+        );
         this.promptSections.push(() => COMMENT_GUIDANCE);
         // Obsidian's skills (src/skills): the system prompt lists them, and read_skill hands over one's instructions.
         this.toolSets.push(() => SKILL_TOOLS);
         this.promptSections.push(skillsGuidance);
+        // The tabs the saved layout already has, seen before the views are registered (see placeViewsOnce).
+        this.tabsInLayout = {
+            chat: this.app.workspace.getLeavesOfType(VIEW_TYPE_CHAT).length > 0,
+            comments: this.app.workspace.getLeavesOfType(VIEW_TYPE_COMMENTS).length > 0,
+        };
         this.registerView(VIEW_TYPE_COMMENTS, (leaf) => new CommentsView(leaf, this));
-        this.registerEditorExtension(
-            commentMarks({ threadsOn: (path) => this.comments.threadsOn(path), openThread: (id) => void this.openThread(id) }),
-        );
-        this.register(this.comments.subscribe(() => this.dispatchToEditors(refreshComments.of(null))));
+        // Orbit Comments' surfaces. In-note comments (margin, selection pill, floating cards) are a switch, off by
+        // default: then a new comment and a click on commented text go to the sidebar list.
+        this.commentsUI = new CommentsController({
+            app: this.app,
+            store: this.comments,
+            plugin: this,
+            getSettings: () => commentSettingsFrom(this.prefs.get('commentSettings')),
+            setSettings: (next) => this.prefs.set('commentSettings', next),
+            excludedFolders: () => this.excludedFolders(),
+            dataFolder: () => this.dataFolder(),
+            openList: () => this.openComments(),
+            composeInList: (capture) => this.composeInList(capture.anchor),
+            showInList: (threadId) => void this.openThread(threadId),
+            readingSelection: (path) => {
+                const selection = this.editorContext?.current.selection;
+                return selection && selection.mode === 'reading' && selection.path === path && selection.from >= 0
+                    ? { text: selection.source, from: selection.from, to: selection.to }
+                    : null;
+            },
+            askAbout: (threadId) => void this.askAboutThread(threadId),
+            notice: (message) => new Notice(message),
+        });
+        this.commentsUI.register();
+        // Excluded folders, the data folder or the comment settings may change in the settings or in a synced data.json.
+        this.register(this.onSettingsChange(() => this.commentsUI.refresh()));
         this.addCommand({ id: 'open-comments', name: t('Open comments'), callback: () => void this.openComments() });
         this.addCommand({
             id: 'comment',
             name: t('Comment on the selection or the whole note'),
-            editorCheckCallback: (checking, _editor, view) => {
-                if (!(view instanceof MarkdownView) || !view.file) return false;
-                if (!checking) this.startComment();
+            // Not an editor command: Obsidian offers those only while a note is edited, and this one also takes a
+            // selection in Reading view.
+            checkCallback: (checking) => {
+                const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+                if (!view?.file) return false;
+                if (!checking) this.commentsUI.commentOnSelection();
                 return true;
             },
         });
+        this.addCommand({
+            id: 'comment-document',
+            name: t('Comment on the whole note'),
+            checkCallback: (checking) => {
+                const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+                if (!view?.file) return false;
+                if (!checking) this.commentsUI.commentOnDocument();
+                return true;
+            },
+        });
+        this.addCommand({ id: 'toggle-margin', name: t('Show comments in the margin'), callback: () => this.commentsUI.toggleMargin() });
         // A note in an excluded folder is not offered with questions (AlphainZ's exclusion boundary).
         this.editorContext = new EditorContext(this.app, (path) => !isExcludedPath(path, this.excludedFolders()));
         this.registerEditorExtension(this.editorContext.extension());
+        // The passage on offer stays drawn in its note while the page's own selection is elsewhere (in the chat, say).
+        this.keptSelection = new KeptSelection({
+            selection: () => this.editorContext.current.selection,
+            inPage: () => this.editorContext.selectionInPage,
+            editors: () => this.editorViews(),
+            shown: () => this.alphainOInView(),
+        });
+        this.registerEditorExtension(this.keptSelection.editorExtension());
+        this.editorContext.subscribe(() => this.keptSelection.schedule());
+        this.registerEvent(this.app.workspace.on('layout-change', () => this.keptSelection.schedule()));
+        this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.keptSelection.schedule()));
+        // Bringing the chat's tab forward again sends only this one.
+        this.registerEvent(this.app.workspace.on('resize', () => this.keptSelection.schedule()));
         // Reading view: every rendered block carries the source lines it came from, so a selection there can be found in the note.
         this.registerMarkdownPostProcessor((el, ctx) => {
             const info = ctx.getSectionInfo(el);
@@ -255,7 +428,10 @@ export default class AlphainOPlugin extends Plugin {
                 return now ? { lineStart: now.lineStart, lineEnd: now.lineEnd } : null;
             });
         });
-        this.registerDomEvent(document, 'selectionchange', () => this.editorContext.readingSelectionChanged(document));
+        this.registerDomEvent(document, 'selectionchange', () => {
+            this.editorContext.readingSelectionChanged(document);
+            this.keptSelection.schedule();
+        });
         this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.editorContext.refreshNote()));
         this.registerEvent(this.app.workspace.on('file-open', () => this.editorContext.refreshNote()));
         this.registerEvent(
@@ -322,24 +498,34 @@ export default class AlphainOPlugin extends Plugin {
                         .setIcon('lightbulb')
                         .onClick(() => void this.handOver(this.editorPassage(editor, view), explainPrompt(this.prefs), true)),
                 );
-                menu.addItem((item) => item.setTitle(t('Comment')).setIcon('message-square-plus').onClick(() => this.startComment()));
             }),
         );
 
+        // A new data folder's comments are watched instead of the old one's, once watching has begun.
+        this.settingsListeners.add(() => {
+            if (this.commentsWatched === null || this.commentsWatched === this.comments.folder()) return;
+            this.watchComments();
+            void this.comments.load();
+        });
         this.app.workspace.onLayoutReady(() => {
+            if (this.unloaded) return;
             if (!this.settings.dataFolder) {
                 this.settings.dataFolder = defaultDataFolder(this.app.vault);
                 this.requestSave();
+            } else if (this.permissionsRestored) {
+                // Put back the permissions an older AlphainO on another computer left out of data.json.
+                this.requestSave();
             }
             this.editorContext.refreshNote();
-            void this.comments.load().then(() => this.watchComments());
+            // Watching starts before the first read, so a file that lands while it reads is read too.
+            this.watchComments();
+            void this.comments.load();
             void this.noteIndex?.start((ref) => this.registerEvent(ref));
             void this.imageIndex?.start((ref) => this.registerEvent(ref));
-            void this.placeChatOnce().then(() => {
-                this.updateRibbonState();
+            void this.placeViewsOnce()
                 // A comments tab opened before this rule sits right of the chat's: it moves to its left.
-                this.placeCommentsBeforeChat();
-            });
+                .then(() => this.withoutStealingFocus(async () => void this.placeCommentsBeforeChat()))
+                .then(() => this.updateRibbonState());
             void this.syncMcp();
         });
         // The data folder moves with a renamed folder that contains it.
@@ -356,12 +542,14 @@ export default class AlphainOPlugin extends Plugin {
     }
 
     async onunload(): Promise<void> {
+        this.unloaded = true;
         if (this.saveTimer !== null) {
             window.clearTimeout(this.saveTimer);
             this.saveTimer = null;
             await this.saveData(this.settings);
         }
         this.settingsListeners.clear();
+        this.keptSelection?.dispose();
         this.editorContext?.dispose();
         // A server change still queued finishes first; none starts after this.
         this.mcpUnloaded = true;
@@ -371,6 +559,8 @@ export default class AlphainOPlugin extends Plugin {
         this.commentsWatcher?.close();
         this.commentsWatcher = null;
         if (this.commentsWatchTimer !== null) window.clearTimeout(this.commentsWatchTimer);
+        if (this.commentsRetryTimer !== null) window.clearTimeout(this.commentsRetryTimer);
+        this.commentsRetryTimer = null;
         // The pictures first: their indexing may be waiting on the notes.
         await this.imageIndex?.stop();
         this.imageIndex = null;
@@ -381,32 +571,59 @@ export default class AlphainOPlugin extends Plugin {
         this.zotero = null;
     }
 
+    /** How long to wait before looking again for a comments folder that is not there yet, or watching it again after a failure. */
+    static readonly COMMENTS_WATCH_RETRY_MS = 30_000;
+
     /**
      * Comment files written on another computer reach the vault without
      * Obsidian telling plugins (the folder is hidden), so the folder is watched
      * on disk and read again, a moment after it settles.
+     *
+     * The folder may not be there yet (no comment written on any computer so
+     * far), and a watcher can fail: then it is tried again every 30 s, and once
+     * it watches, the folder is read for what arrived meanwhile. A new data
+     * folder (set here, synced, or moved with a renamed folder) is watched
+     * instead of the old one (a settings listener in onload).
      */
     private watchComments(): void {
         this.commentsWatcher?.close();
         this.commentsWatcher = null;
+        if (this.commentsRetryTimer !== null) window.clearTimeout(this.commentsRetryTimer);
+        this.commentsRetryTimer = null;
+        if (this.unloaded) return;
         const adapter = this.app.vault.adapter;
         if (!(adapter instanceof FileSystemAdapter)) return;
-        const folder = nodePath.join(adapter.getBasePath(), this.comments.folder());
+        const relative = this.comments.folder();
+        this.commentsWatched = relative;
         try {
-            this.commentsWatcher = watch(folder, { recursive: true }, () => {
+            const watcher = watch(nodePath.join(adapter.getBasePath(), relative), { recursive: true }, () => {
                 if (this.commentsWatchTimer !== null) window.clearTimeout(this.commentsWatchTimer);
                 this.commentsWatchTimer = window.setTimeout(() => {
                     this.commentsWatchTimer = null;
                     void this.comments.load();
                 }, 700);
             });
-            this.commentsWatcher.on('error', () => {
-                this.commentsWatcher?.close();
+            watcher.on('error', () => {
+                watcher.close();
+                if (this.commentsWatcher !== watcher) return;
                 this.commentsWatcher = null;
+                this.watchCommentsLater();
             });
+            this.commentsWatcher = watcher;
         } catch {
-            // No comments folder yet: the first comment creates it, and the plugin's own writes need no watching.
+            // No comments folder yet: a comment written here, or one synced in, creates it.
+            this.watchCommentsLater();
         }
+    }
+
+    /** Try watching the comments folder again in a while, and read it once watching. */
+    private watchCommentsLater(): void {
+        if (this.unloaded || this.commentsRetryTimer !== null) return;
+        this.commentsRetryTimer = window.setTimeout(() => {
+            this.commentsRetryTimer = null;
+            this.watchComments();
+            if (this.commentsWatcher) void this.comments.load();
+        }, AlphainOPlugin.COMMENTS_WATCH_RETRY_MS);
     }
 
     /** Commands for reviewing an edit in the note: next/previous change, accept/reject one, accept/reject all. */
@@ -595,7 +812,26 @@ export default class AlphainOPlugin extends Plugin {
         this.zotero = null;
         if (!this.settings.zoteroEnabled) return;
         this.zoteroClient = new AlphainZClient({ port: this.settings.zoteroPort });
-        this.zotero = zoteroTools(this.zoteroClient);
+        this.zotero = zoteroTools(this.zoteroClient, { onListed: (offered) => offered > 0 && this.markZoteroSeen() });
+    }
+
+    /** Whether AlphainZ has ever offered its tools on this computer (kept in local storage: it must not sync). */
+    zoteroSeen(): boolean {
+        try {
+            return this.app.loadLocalStorage(ZOTERO_SEEN_KEY) === true;
+        } catch {
+            return false;
+        }
+    }
+
+    /** Remembers that AlphainZ answered here, so the prompt says when it is out of reach later. */
+    markZoteroSeen(): void {
+        if (this.zoteroSeen()) return;
+        try {
+            this.app.saveLocalStorage(ZOTERO_SEEN_KEY, true);
+        } catch {
+            // Only decides whether the prompt mentions the library when it is out of reach.
+        }
     }
 
     /** Hand the selected passage to the chat, opening it if need be. */
@@ -777,6 +1013,23 @@ export default class AlphainOPlugin extends Plugin {
         return () => this.threadListeners.delete(listener);
     }
 
+    private readonly compactionListeners = new Set<(id: string, record: ThreadCompaction | null) => void>();
+
+    /**
+     * A chat's summary was stored or discarded in its file. The view showing that chat takes it, whichever view
+     * started the pass (the one that did may have been closed, or the chat popped out, while the summary was written),
+     * and so does the chat parked for the view to reopen with.
+     */
+    compactionChanged(id: string, record: ThreadCompaction | null): void {
+        if (this.lastConversation?.id === id) this.lastConversation = { ...this.lastConversation, compaction: record };
+        for (const listener of this.compactionListeners) listener(id, record);
+    }
+
+    onCompactionChanged(listener: (id: string, record: ThreadCompaction | null) => void): () => void {
+        this.compactionListeners.add(listener);
+        return () => this.compactionListeners.delete(listener);
+    }
+
     /**
      * Save a whole chat as a note, in a folder the user picks (AlphainZ's "Save
      * chat as note…"): the chat as AlphainZ writes it, each question linking
@@ -887,34 +1140,11 @@ export default class AlphainOPlugin extends Plugin {
 
     /** Start a comment on the selection in the open note (editor or Reading view), or on the whole note when nothing is selected. */
     startComment(): void {
-        const view = this.app.workspace.getActiveViewOfType(MarkdownView) ?? this.recentMarkdownView();
-        const file = view?.file;
-        if (!view || !file) {
-            new Notice(t('Open a note to comment on it.'));
-            return;
-        }
-        const editor = view.editor;
-        let text = editor.getValue();
-        let from = 0;
-        let to = 0;
-        const reading = this.editorContext.current.selection;
-        if (view.getMode() === 'preview' && reading && reading.mode === 'reading' && reading.path === file.path) {
-            if (reading.from < 0) {
-                new Notice(t('This selection could not be found in the note’s text. Select it in the editor instead.'));
-                return;
-            }
-            text = reading.source;
-            from = reading.from;
-            to = reading.to;
-        } else if (editor.somethingSelected()) {
-            from = editor.posToOffset(editor.getCursor('from'));
-            to = editor.posToOffset(editor.getCursor('to'));
-        }
-        const anchor = this.anchorFor(file.path, text, from, to);
-        if (!anchor) {
-            new Notice(t('This passage is too long to keep as a comment range.'));
-            return;
-        }
+        this.commentsUI.commentOnSelection();
+    }
+
+    /** The sidebar list takes a new comment on a passage (in-note comments are off): its draft card at the top. */
+    composeInList(anchor: CommentAnchor): void {
         this.commentDraft = { anchor };
         void this.openComments().then(() => {
             for (const listener of this.commentListeners) listener({ kind: 'draft' });
@@ -948,35 +1178,17 @@ export default class AlphainOPlugin extends Plugin {
         await this.handOver(quote, t('About this comment: {comment}', { comment }));
     }
 
-    /** Open a note with an anchored passage selected, where it is now. */
-    async revealAnchor(anchor: CommentAnchor): Promise<void> {
-        await this.app.workspace.openLinkText(anchor.path, '', false);
-        const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-        if (!view || view.file?.path !== anchor.path || anchor.kind === 'document') return;
-        const editor = view.editor;
-        const text = editor.getValue();
-        const place = resolveAnchor(anchor, text);
-        const length = normalized(text).length;
-        const [from, to] = place.status === 'attached' ? [place.from, place.to] : [Math.min(anchor.from, length), Math.min(anchor.from, length)];
-        const start = editor.offsetToPos(Math.min(from, length));
-        const end = editor.offsetToPos(Math.min(to, length));
-        editor.setSelection(start, end);
-        editor.scrollIntoView({ from: start, to: end }, true);
-    }
-
-    /** Draw one thread's passage stronger in every editor (null: none). */
-    focusThreadInEditors(threadId: string | null): void {
-        this.dispatchToEditors(focusThread.of(threadId));
-    }
-
-    private dispatchToEditors(effect: StateEffect<unknown>): void {
+    /** The CodeMirror view of every open Markdown editor. */
+    private editorViews(): EditorView[] {
+        const views: EditorView[] = [];
         for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
             const view = leaf.view;
             if (!(view instanceof MarkdownView)) continue;
             // The editor's CodeMirror view: not in the public typings, but every editor extension relies on it.
             const cm = (view.editor as unknown as { cm?: EditorView }).cm;
-            cm?.dispatch({ effects: effect });
+            if (cm) views.push(cm);
         }
+        return views;
     }
 
     /** The Markdown view last used in the main area, while a sidebar has focus. */
@@ -1009,9 +1221,56 @@ export default class AlphainOPlugin extends Plugin {
         if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
         this.saveTimer = window.setTimeout(() => {
             this.saveTimer = null;
+            this.savedSettings = settingsSnapshot(this.settings);
             void this.saveData(this.settings);
         }, 300);
         for (const listener of this.settingsListeners) listener();
+    }
+
+    /**
+     * data.json changed on disk without this plugin writing it: the vault synced it from another computer. Its
+     * settings take the place of these, except where a change made here is still waiting to be saved, or the file
+     * lacks a setting (an older AlphainO writes no permissions): those keep this computer's value (withSyncedSettings).
+     * Everything that reads the settings follows (the permissions, the in-note comments switch, the model, MCP, the
+     * data folder). Nothing is saved back for this: a save waiting here writes the merged settings.
+     */
+    async onExternalSettingsChange(): Promise<void> {
+        if (this.unloaded) return;
+        let raw: unknown;
+        try {
+            raw = await this.loadData();
+        } catch {
+            // Not readable yet (still syncing): the next change reads it again.
+            return;
+        }
+        if (this.unloaded) return;
+        const synced = withSyncedSettings(this.settings, this.savedSettings, raw);
+        if (!synced) return;
+        this.savedSettings = synced.base;
+        // The file may come back as this computer wrote it (a sync client touching it): nothing to follow then.
+        if (!synced.changed) return;
+        Object.assign(this.settings, synced.settings);
+        for (const listener of this.settingsListeners) listener();
+    }
+
+    /** The vault's permissions as this computer last read or set them, from its local storage (not synced). */
+    private keptPermissions(): unknown {
+        try {
+            return this.app.loadLocalStorage(PERMISSIONS_KEPT_KEY);
+        } catch {
+            return null;
+        }
+    }
+
+    /** Remember the permissions in force, for a data.json that comes back without them (startupSettings). */
+    private keepPermissions(): void {
+        const permissions = this.settings.permissions;
+        if (JSON.stringify(this.keptPermissions()) === JSON.stringify(permissions)) return;
+        try {
+            this.app.saveLocalStorage(PERMISSIONS_KEPT_KEY, permissions);
+        } catch {
+            // Only a fallback for a data.json saved by an older AlphainO.
+        }
     }
 
     /** Be told when a setting changes; returns the unsubscribe. */
@@ -1022,6 +1281,11 @@ export default class AlphainOPlugin extends Plugin {
 
     dataFolder(): string {
         return this.settings.dataFolder || defaultDataFolder(this.app.vault);
+    }
+
+    /** This computer's id, for the chat (attached files are kept per computer). */
+    thisDevice(): string {
+        return this.deviceId();
     }
 
     /** This computer's id, recorded in the files it writes. Kept in local storage: it must not sync. */
@@ -1071,15 +1335,31 @@ export default class AlphainOPlugin extends Plugin {
      */
     async prepareRun(signal: AbortSignal, context: RunContext = { vision: true }): Promise<{ systemPrompt: string; tools: ToolSet['schemas']; dispatch: ToolSet['dispatch'] }> {
         const sets = this.toolSets.map((get) => get(context)).filter((set): set is ToolSet => set !== null);
-        let library: SystemPromptOptions['library'] = 'off';
-        if (this.zotero) {
-            const schemas = await this.zotero.schemas(signal);
-            library = schemas.length > 0 ? 'available' : 'unavailable';
-            if (schemas.length > 0) sets.push({ schemas, dispatch: this.zotero.dispatcher(signal) });
-        }
+        // On a computer where AlphainZ has never answered, a question waits for it only briefly (AlphainZ's rule).
+        const zotero = await zoteroForQuestion(this.zotero, this.zoteroSeen(), signal);
+        const library: SystemPromptOptions['library'] = zotero.library;
+        if (zotero.schemas.length > 0) sets.push({ schemas: zotero.schemas, dispatch: zotero.dispatch });
         const combined = combineToolSets(sets);
+        // Every zotero_ name is the library's: a call made while none is offered (one the model saw earlier in the
+        // chat, say) fails with the reason, not as an unknown tool.
+        const dispatch: ToolSet['dispatch'] = (name, args, context) =>
+            zotero.owns(name) ? zotero.dispatch(name, args, context) : combined.dispatch(name, args, context);
+        // The writing tools behind the permission rules (src/permissions): left out while Read only, asked about on a
+        // card in the answer, applied, or kept for review after it.
+        const gated = gateTools(
+            { schemas: combined.schemas, dispatch },
+            {
+                settings: () => this.settings.permissions,
+                place: context.place,
+                signal,
+                readNote: async (noteId) => {
+                    const found = locateNote(this.app, noteId, this.excludedFolders());
+                    return 'file' in found ? this.app.vault.read(found.file) : null;
+                },
+            },
+        );
         const sections = this.promptSections.map((get) => get()).filter((section): section is string => Boolean(section));
-        return { systemPrompt: this.systemPrompt({ library, sections }), tools: combined.schemas, dispatch: combined.dispatch };
+        return { systemPrompt: this.systemPrompt({ library, sections }), tools: gated.schemas, dispatch: gated.dispatch };
     }
 
     maxModelRequests(): number {
@@ -1093,21 +1373,64 @@ export default class AlphainOPlugin extends Plugin {
             .some((leaf) => leaf.view.containerEl.isShown());
     }
 
+    /** Whether an AlphainO view (the chat, the comments) is on screen. */
+    private alphainOInView(): boolean {
+        return this.chatInView() || this.app.workspace.getLeavesOfType(VIEW_TYPE_COMMENTS).some((leaf) => leaf.view.containerEl.isShown());
+    }
+
     updateRibbonState(): void {
         this.ribbonEl?.toggleClass('is-alphaino-open', this.chatInView());
     }
 
     /**
-     * On the first run, put the chat in the right sidebar without focusing it,
-     * so its tab is there to find. Once only: closing it is the user's choice.
+     * On the first run on a computer, put the chat and the comments in the right sidebar, so their tabs (the
+     * panda, the comments) are there to find: the comments just left of the chat, whose tab stays the
+     * rightmost. Neither is shown or focused. Once per view and computer, kept in local storage: closing one
+     * is the user's choice there, and data.json, which syncs with the vault, must not decide for another
+     * computer (11-29: the owner's Windows PC got the Mac's "placed" and showed neither tab until the panda
+     * was clicked and the comments opened).
+     *
+     * A tab the saved layout had when the plugin loaded counts as there (`tabsInLayout`): when the plugin is
+     * turned on in a layout that is ready already (trusting the vault's plugins), this runs right after the
+     * views are registered, while Obsidian rebuilds those tabs and they report no type for a moment.
      */
-    private async placeChatOnce(): Promise<void> {
-        if (this.settings.chatPlaced) return;
-        this.settings.chatPlaced = true;
-        this.requestSave();
+    private async placeViewsOnce(): Promise<void> {
         const { workspace } = this.app;
-        if (workspace.getLeavesOfType(VIEW_TYPE_CHAT).length > 0) return;
-        await workspace.getRightLeaf(false)?.setViewState({ type: VIEW_TYPE_CHAT, active: false });
+        const due = (key: string): boolean => {
+            if (this.app.loadLocalStorage(key) === true) return false;
+            this.app.saveLocalStorage(key, true);
+            return true;
+        };
+        const chat = due(CHAT_PLACED_KEY) && !this.tabsInLayout.chat && workspace.getLeavesOfType(VIEW_TYPE_CHAT).length === 0;
+        const comments = due(COMMENTS_PLACED_KEY) && !this.tabsInLayout.comments && workspace.getLeavesOfType(VIEW_TYPE_COMMENTS).length === 0;
+        if (!chat && !comments) return;
+        await this.withoutStealingFocus(async () => {
+            // A new tab at the end of the sidebar is neither shown nor focused, so the comments go first and the
+            // chat's tab ends up the rightmost. Next to a chat already there, the comments go just left of it.
+            if (comments) {
+                const leaf = chat ? workspace.getRightLeaf(false) : (this.leafBeforeChat() ?? workspace.getRightLeaf(false));
+                await leaf?.setViewState({ type: VIEW_TYPE_COMMENTS, active: false });
+            }
+            if (chat) await workspace.getRightLeaf(false)?.setViewState({ type: VIEW_TYPE_CHAT, active: false });
+        });
+    }
+
+    /**
+     * Do `change`, which adds or moves AlphainO's tabs, and then give back the tab the chat's group showed and
+     * the active pane: createLeafInParent shows the new tab and makes it the active pane (Obsidian 1.15.1,
+     * checked 11-29), which at startup took the focus from the note being edited.
+     */
+    private async withoutStealingFocus(change: () => Promise<void>): Promise<void> {
+        const { workspace } = this.app;
+        const active = workspace.getActiveViewOfType(View)?.leaf ?? null;
+        const hadFocus = !!active && active.view.containerEl.contains(active.view.containerEl.ownerDocument.activeElement);
+        const group = workspace.getLeavesOfType(VIEW_TYPE_CHAT)[0]?.parent as unknown as TabGroup | undefined;
+        const shown = shownTab(group);
+        await change();
+        if (group && shown && group.children?.includes(shown) && shownTab(group) !== shown) group.selectTab?.(shown);
+        if (active && active.view.containerEl.isConnected && workspace.getActiveViewOfType(View)?.leaf !== active) {
+            workspace.setActiveLeaf(active, { focus: hadFocus });
+        }
     }
 
     async openChat(): Promise<void> {

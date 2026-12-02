@@ -45,7 +45,18 @@ const LUCIDE = {
     'more-horizontal': '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
     'message-square-plus': '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><line x1="9" x2="15" y1="10" y2="10"/><line x1="12" x2="12" y1="7" y2="13"/>',
 };
-class Component { load() {} unload() {} register() {} registerEvent() {} }
+// Enough of Obsidian's Component for the comment threads: children load and unload with their owner.
+class Component {
+    constructor() { this._children = []; this._cleanups = []; this._loaded = false; }
+    load() { if (this._loaded) return; this._loaded = true; this.onload?.(); for (const child of this._children) child.load(); }
+    unload() { if (!this._loaded) return; this._loaded = false; for (const child of this._children.splice(0)) child.unload(); for (const cleanup of this._cleanups.splice(0)) { try { cleanup(); } catch {} } this.onunload?.(); }
+    addChild(child) { this._children.push(child); if (this._loaded) child.load(); return child; }
+    removeChild(child) { const at = this._children.indexOf(child); if (at >= 0) this._children.splice(at, 1); child.unload(); return child; }
+    register(cleanup) { this._cleanups.push(cleanup); }
+    registerEvent() {} registerDomEvent() {} registerInterval(id) { return id; }
+}
+// Menus record their items, so a check can choose one by its title.
+const menus = [];
 const views = {};
 const settingTabs = [];
 const obsidian = {
@@ -78,13 +89,23 @@ const obsidian = {
     },
     FuzzySuggestModal: class { constructor(app) { this.app = app; } setPlaceholder() {} open() {} close() {} onClose() {} },
     ButtonComponent: class {}, TextComponent: class {}, ToggleComponent: class {}, DropdownComponent: class {},
-    Menu: class { addItem() { return this; } addSeparator() { return this; } showAtMouseEvent() {} showAtPosition() {} },
+    Menu: class {
+        constructor() { this.items = []; menus.push(this); }
+        addItem(build) {
+            const item = { title: '', disabled: false, run: null };
+            const api = { setTitle: (t) => { item.title = t; return api; }, setIcon: () => api, setWarning: () => api, setDisabled: (off) => { item.disabled = Boolean(off); return api; }, setChecked: () => api, setSection: () => api, onClick: (run) => { item.run = run; return api; } };
+            build?.(api); this.items.push(item); return this;
+        }
+        addSeparator() { return this; } showAtMouseEvent() {} showAtPosition() {} hide() {}
+    },
+    Scope: class { constructor() {} register() {} unregister() {} },
+    MarkdownRenderChild: class extends Component { constructor(containerEl) { super(); this.containerEl = containerEl; } },
     editorInfoField: { name: 'editorInfoField' },
     prepareFuzzySearch: (q) => (text) => (text.toLowerCase().includes(q.toLowerCase()) ? { score: 1, matches: [] } : null),
     MarkdownView: class {},
     MarkdownRenderer: { render: async (app, md, el) => { el.textContent = md; } },
     Plugin: class extends Component {
-        constructor(app, manifest) { super(); this.app = app; this.manifest = manifest; this._data = null; }
+        constructor(app, manifest) { super(); this._loaded = true; this.app = app; this.manifest = manifest; this._data = null; }
         async loadData() { return this._data; }
         async saveData(d) { this._data = JSON.parse(JSON.stringify(d)); }
         addRibbonIcon(icon, title) { calls.push(['ribbon', icon, title]); return w.document.createElement('div'); }
@@ -128,6 +149,13 @@ const obsidian = {
             callback(toggle);
             return this;
         }
+        addSlider(callback) {
+            const sliderEl = this.controlEl.createEl('input');
+            sliderEl.type = 'range';
+            const slider = { sliderEl, setLimits(min, max, step) { sliderEl.min = String(min); sliderEl.max = String(max); sliderEl.step = String(step); return slider; }, setValue(v) { sliderEl.value = String(v); return slider; }, setDynamicTooltip() { return slider; }, onChange(f) { sliderEl.addEventListener('input', () => f(Number(sliderEl.value))); return slider; }, setDisabled() { return slider; } };
+            callback(slider);
+            return this;
+        }
         addButton(callback) {
             const buttonEl = this.controlEl.createEl('button');
             const button = { buttonEl, setButtonText(v) { buttonEl.textContent = v; return button; }, setCta() { buttonEl.classList.add('mod-cta'); return button; }, setWarning() { buttonEl.classList.add('mod-warning'); return button; }, onClick(f) { buttonEl.addEventListener('click', f); return button; }, setDisabled(v) { buttonEl.disabled = Boolean(v); return button; }, setTooltip() { return button; } };
@@ -160,6 +188,10 @@ const server = http.createServer((req, res) => {
         // STEPS: the answer first lists the tags and folders (two tool calls), then writes.
         const lastUser = [...(request.messages ?? [])].reverse().find((m) => m.role === 'user');
         const steps = JSON.stringify(lastUser ?? {}).includes('STEPS');
+        // ZWRITE: the answer calls a Zotero tool that changes the library (kept out of the chat), then answers.
+        const zwrite = JSON.stringify(lastUser ?? {}).includes('ZWRITE');
+        // MAKENOTE: the answer creates a note (behind the permission rules, 11-30), then says what the tool answered.
+        const makeNote = JSON.stringify(lastUser ?? {}).includes('MAKENOTE');
         const afterTools = request.messages?.[request.messages.length - 1]?.role === 'tool';
         const mainCount = seen.filter((r) => Array.isArray(r.tools) && r.tools.length > 0).length;
         // THINK: a reasoning model's stream: thinking before each step (two calls, then one more), then the answer.
@@ -182,6 +214,12 @@ const server = http.createServer((req, res) => {
             chunks.push({ choices: [{ index: 0, delta: { reasoning_content: 'I have enough. Let me write a short answer.' } }] });
             chunks.push({ choices: [{ index: 0, delta: { content: 'Your vault has two folders, two notes and no tags.' } }] });
             chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+        } else if (String(request.messages?.[0]?.content ?? '').startsWith('Summarize the earlier part')) {
+            // A long chat's summary (compaction): no tools, AlphainO's summary prompt. __slowSummary holds it back.
+            const pieces = globalThis.__slowSummary ? 12 : 1;
+            const words = 'Topic: bees in this vault. Key findings so far: what bees eat, and how they dance. Open questions: none yet.';
+            for (let k = 0; k < pieces; k += 1) chunks.push({ choices: [{ index: 0, delta: { content: pieces === 1 ? words : k === 0 ? words : '' } }] });
+            chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
         } else if (isMain && skillAsked && !afterTools) {
             chunks.push({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_s1', type: 'function', function: { name: 'read_skill', arguments: '{"name":"obsidian-markdown"}' } }] } }] });
             chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });
@@ -190,6 +228,19 @@ const server = http.createServer((req, res) => {
             chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
         } else if (!isMain) {
             chunks.push({ choices: [{ index: 0, delta: { content: 'Bees and nectar' } }] });
+            chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+        } else if (isMain && zwrite && !afterTools) {
+            chunks.push({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_z', type: 'function', function: { name: 'zotero_create_note', arguments: '{"title":"T"}' } }] } }] });
+            chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });
+        } else if (isMain && zwrite) {
+            chunks.push({ choices: [{ index: 0, delta: { content: 'I cannot write to Zotero from here.' } }] });
+            chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+        } else if (isMain && makeNote && !afterTools) {
+            chunks.push({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_n', type: 'function', function: { name: 'create_note', arguments: '{"title":"Pollinators","content":"Bees and hoverflies."}' } }] } }] });
+            chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] });
+        } else if (isMain && makeNote) {
+            const said = String(request.messages[request.messages.length - 1]?.content ?? '');
+            chunks.push({ choices: [{ index: 0, delta: { content: said.includes('rejected') ? 'The note was not made.' : 'The note is made.' } }] });
             chunks.push({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
         } else if (steps && !afterTools) {
             chunks.push({ choices: [{ index: 0, delta: { content: 'Let me look.' } }] });
@@ -223,15 +274,50 @@ const server = http.createServer((req, res) => {
                 res.end();
                 clearInterval(tick);
             }
-        }, slow ? 40 : 15);
+        }, slow ? 40 : globalThis.__slowSummary && String(request.messages?.[0]?.content ?? '').startsWith('Summarize') ? 100 : 15);
         res.on('close', () => clearInterval(tick));
+    });
+});
+
+// A stand-in for AlphainZ's MCP server in Zotero, so the smoke test never reaches the real Zotero on 23119: one tool
+// that reads, one that writes (create_note, which AlphainO must not offer).
+const zoteroCalls = [];
+const zoteroServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+        const rpc = JSON.parse(body || '{}');
+        zoteroCalls.push(rpc);
+        const reply = (result) => {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }));
+        };
+        if (req.url !== '/alphainz/mcp') {
+            res.writeHead(404);
+            res.end('No endpoint found');
+        } else if (rpc.method === 'tools/list') {
+            reply({
+                tools: [
+                    { name: 'search_by_topic', description: 'Search the library by topic.', inputSchema: { type: 'object', properties: { topic_query: { type: 'string' } }, required: ['topic_query'] }, annotations: { readOnlyHint: true } },
+                    { name: 'create_note', description: 'Create a note in the library.', inputSchema: { type: 'object', properties: { title: { type: 'string' } } }, annotations: { readOnlyHint: false } },
+                ],
+            });
+        } else {
+            reply({ content: [{ type: 'text', text: '[]' }] });
+        }
     });
 });
 
 (async () => {
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const port = server.address().port;
+    await new Promise((r) => zoteroServer.listen(0, '127.0.0.1', r));
+    const zoteroPort = zoteroServer.address().port;
+    const localStore = new Map();
     const files = new Map(), folders = new Set(['Agent']);
+    // What is put in the right sidebar while the plugin starts (getRightLeaf answers only then, null as before after).
+    const placed = [];
+    let rightLeaves = true;
     const NoteFile = require('obsidian').TFile;
     const bees = Object.assign(new NoteFile(), { path: 'Biology/Bees.md', basename: 'Bees', extension: 'md', stat: { mtime: 2 }, parent: { path: 'Biology' } });
     const flowers = Object.assign(new NoteFile(), { path: 'Biology/Flowers.md', basename: 'Flowers', extension: 'md', stat: { mtime: 1 }, parent: { path: 'Biology' } });
@@ -257,16 +343,18 @@ const server = http.createServer((req, res) => {
                 }),
             },
         },
-        workspace: { on: () => ({}), trigger() {}, onLayoutReady: (cb) => cb(), getActiveFile: () => bees, getLastOpenFiles: () => ['Biology/Flowers.md'], offref() {}, getMostRecentLeaf: () => null, rootSplit: {}, getActiveViewOfType: () => null, getLeavesOfType: () => [], getRightLeaf: () => null, revealLeaf: async () => {} },
+        workspace: { on: () => ({}), trigger() {}, onLayoutReady: (cb) => cb(), getActiveFile: () => bees, getLastOpenFiles: () => ['Biology/Flowers.md'], offref() {}, getMostRecentLeaf: () => null, rootSplit: {}, getActiveViewOfType: () => null, getLeavesOfType: () => [], getRightLeaf: () => (rightLeaves ? { setViewState: async (state) => void placed.push(state) } : null), revealLeaf: async () => {} },
         secretStorage: { getSecret: () => null },
-        loadLocalStorage: () => null,
-        saveLocalStorage: () => {},
+        loadLocalStorage: (key) => (localStore.has(key) ? localStore.get(key) : null),
+        saveLocalStorage: (key, value) => (value === null ? localStore.delete(key) : localStore.set(key, value)),
     };
     globalThis.__app = app;
     const Plugin = require(path.resolve(process.argv[2])).default;
     const plugin = new Plugin(app, { id: 'alphaino', version: '0.0.1' });
     // DUMP_NOMODEL: open the chat with nothing set up and write it out (the "No model" card), skipping the checks.
-    plugin._data = process.env.DUMP_NOMODEL ? { prefs: {} } : { prefs: { llmProvider: 'ollama', llmModel: 'fake-model', ollamaBaseUrl: `http://127.0.0.1:${port}` } };
+    plugin._data = process.env.DUMP_NOMODEL
+        ? { prefs: {}, zoteroPort }
+        : { prefs: { llmProvider: 'ollama', llmModel: 'fake-model', ollamaBaseUrl: `http://127.0.0.1:${port}` }, zoteroPort };
     await plugin.onload();
     const view = views['alphaino-chat']({});
     await view.onOpen();
@@ -278,6 +366,7 @@ const server = http.createServer((req, res) => {
         await view.onClose();
         await plugin.onunload();
         server.close();
+        zoteroServer.close();
         return;
     }
     const check = (label, ok) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}`); if (!ok) process.exitCode = 1; };
@@ -285,6 +374,13 @@ const server = http.createServer((req, res) => {
     check('empty view: AlphainZ’s greeting with the message box in the middle', (root.querySelector('#welcome-page .text-2xl')?.textContent ?? '') === 'How can I help you?' && !!root.querySelector('#welcome-page .alphaino-composer textarea'));
     check('the model button names the model', root.querySelector('.alphaino-model-name')?.textContent === 'fake-model');
     check('the panda icon is registered and used for the ribbon', calls.some((c) => c[0] === 'addIcon' && c[1] === 'alphaino-panda') && calls.some((c) => c[0] === 'ribbon' && c[1] === 'alphaino-panda'));
+    // A computer that never had AlphainO's tabs (empty local storage, none in the layout), whatever data.json says.
+    check('first run on a computer: the chat and the comments go in the right sidebar, neither focused', placed.some((s) => s.type === 'alphaino-chat' && s.active === false) && placed.some((s) => s.type === 'alphaino-comments' && s.active === false));
+    check('… remembered on this computer (local storage), not in data.json', localStore.get('alphaino-chat-placed') === true && localStore.get('alphaino-comments-placed') === true && !('chatPlaced' in (plugin.settings ?? {})));
+    const placedBefore = placed.length;
+    await plugin.placeViewsOnce();
+    check('… once: a later start does not put them back (closing one is the user’s choice)', placed.length === placedBefore);
+    rightLeaves = false;
 
     const textarea = root.querySelector('textarea');
     const setter = Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype, 'value').set;
@@ -305,6 +401,11 @@ const server = http.createServer((req, res) => {
     }
     check('the answer streamed into the view', root.textContent.includes('Bees eat **nectar** and pollen.'));
     check('the question went to the model with the system prompt and the tools', seen[0]?.messages?.[0]?.role === 'system' && JSON.stringify(seen[0].messages).includes('What do bees eat?') && seen[0].model === 'fake-model' && seen[0].stream === true && seen[0].tools.some((tool) => tool.function?.name === 'return_suggestions'));
+    // The Zotero library through (a stand-in for) AlphainZ: its reading tool is offered, its writing one is not, and
+    // this computer now counts as one where AlphainZ answered.
+    const firstTools = (seen[0]?.tools ?? []).map((tool) => tool.function?.name);
+    check('zotero: AlphainZ’s reading tool is offered with the prefix, its writing tool is not', firstTools.includes('zotero_search_by_topic') && !firstTools.includes('zotero_create_note') && zoteroCalls.some((rpc) => rpc.method === 'tools/list'));
+    check('zotero: the system prompt says the library is reachable, and this computer is remembered', String(seen[0]?.messages?.[0]?.content ?? '').includes('reachable through AlphainZ') && localStore.get('alphaino-zotero-seen') === true);
     const skillTool = seen[0]?.tools?.find((tool) => tool.function?.name === 'read_skill');
     const skillNames = ['obsidian-markdown', 'obsidian-bases', 'json-canvas'];
     check('skills: read_skill is offered with Obsidian’s three skills, and the system prompt lists them', JSON.stringify(skillTool?.function?.parameters?.properties?.name?.enum) === JSON.stringify(skillNames) && skillNames.every((name) => String(seen[0]?.messages?.[0]?.content ?? '').includes(`\`${name}\`: `)));
@@ -549,8 +650,76 @@ const server = http.createServer((req, res) => {
         }
         const menuButton = reopened.contentEl.querySelector('#alphainz-header [aria-label="Chat actions"]');
         check('chat actions: the ⋯ menu is in the header of a chat with questions', !!menuButton);
+        // AlphainZ's menus are drawn in the window's body (src/view/menuLayer.tsx): inside the view, which in Obsidian sits
+        // in a leaf with `contain: strict`, a fixed menu lands away from its button (off screen in the right sidebar).
+        menuButton?.click();
+        for (let i = 0; i < 50 && !w.document.querySelector('[role="menu"]'); i += 1) await new Promise((r) => setTimeout(r, 10));
+        const openMenu = w.document.querySelector('[role="menu"]');
+        const menuLayer = openMenu?.closest('.alphaino-menu-layer');
+        check(
+            'menus: the ⋯ menu opens in a layer in the window’s body, styled as the chat (alphainz-root), not inside the view',
+            !!openMenu && !!menuLayer && menuLayer.parentElement === w.document.body && menuLayer.classList.contains('alphainz-root') && !reopened.contentEl.contains(openMenu),
+        );
+        w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        for (let i = 0; i < 50 && w.document.querySelector('.alphaino-menu-layer'); i += 1) await new Promise((r) => setTimeout(r, 10));
+        check('menus: Escape closes it, and its layer goes with it', !w.document.querySelector('[role="menu"]') && !w.document.querySelector('.alphaino-menu-layer'));
         // Working steps fold behind one line once the answer is done (AlphainZ's work stream, collapsed by default).
         const rootR = reopened.contentEl;
+        // A Zotero tool AlphainO keeps out (it changes the library): the call fails, the model reads why, and the step is red.
+        const runsBeforeZ = rootR.querySelectorAll('.alphaino-run').length;
+        const seenBeforeZ = seen.length;
+        await typeInto(rootR, 'ZWRITE a note into Zotero');
+        rootR.querySelector('.alphaino-composer button[aria-label="Send message"]').click();
+        for (let i = 0; i < 150 && !(rootR.textContent ?? '').includes('I cannot write to Zotero from here.'); i += 1) await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => setTimeout(r, 200));
+        const zRun = [...rootR.querySelectorAll('.alphaino-run')].pop();
+        const zFold = zRun?.querySelector('.work-stream [data-step-group="true"]');
+        if (zFold?.getAttribute('aria-expanded') === 'false') zFold.click();
+        await new Promise((r) => setTimeout(r, 30));
+        if (process.env.DUMP_ZWRITE) require('node:fs').writeFileSync(process.env.DUMP_ZWRITE, zRun?.outerHTML ?? '');
+        const zReply = seen.slice(seenBeforeZ).flatMap((request) => request.messages ?? []).find((message) => message.role === 'tool' && message.name === 'zotero_create_note');
+        check('zotero: a Zotero tool that changes the library fails, and the model reads why', String(zReply?.content ?? '').includes('failed') && String(zReply?.content ?? '').includes('turned off in AlphainO'));
+        check('zotero: that step shows as failed, in red with an alert', rootR.querySelectorAll('.alphaino-run').length === runsBeforeZ + 1 && !!zRun?.querySelector('.font-color-red'));
+        // Permissions (11-30): at Manual a change waits on a card under its answer; Reject leaves the vault alone and the
+        // model reads that, Apply makes it. (This smoke vault is an install from before permissions, so Full access.)
+        check('permissions: an install from before 11-30 keeps Full access', plugin.settings.permissions?.level === 'full_access');
+        app.vault.create = async (p, data) => {
+            files.set(p, data);
+            return Object.assign(new NoteFile(), { path: p, basename: p.replace(/\.md$/, ''), extension: 'md', stat: { mtime: 3 }, parent: null });
+        };
+        plugin.settings.permissions = { level: 'manual', rules: { note_creation: 'always_ask', note_edits: 'always_ask', comments: 'always_ask' } };
+        const cardRun = async (decision, answer) => {
+            const seenBefore = seen.length;
+            await typeInto(rootR, 'MAKENOTE about pollinators');
+            rootR.querySelector('.alphaino-composer button[aria-label="Send message"]').click();
+            for (let i = 0; i < 150 && !rootR.querySelector('.alphaino-change-card.is-pending'); i += 1) await new Promise((r) => setTimeout(r, 30));
+            const card = rootR.querySelector('.alphaino-change-card.is-pending');
+            const shown = { card: !!card, text: card?.textContent ?? '', written: files.has('Pollinators.md'), inRun: !!card?.closest('.alphaino-run') };
+            [...(card?.querySelectorAll('button') ?? [])].find((button) => (button.textContent ?? '').trim() === decision)?.click();
+            for (let i = 0; i < 150 && !(rootR.textContent ?? '').includes(answer); i += 1) await new Promise((r) => setTimeout(r, 30));
+            await new Promise((r) => setTimeout(r, 100));
+            // The newest create_note result the model read (earlier ones come along in the history).
+            const reply = (seen.slice(seenBefore).pop()?.messages ?? []).filter((message) => message.role === 'tool' && message.name === 'create_note').pop();
+            const last = [...rootR.querySelectorAll('.alphaino-change-card')].pop();
+            return { ...shown, answered: (rootR.textContent ?? '').includes(answer), reply: String(reply?.content ?? ''), state: last?.getAttribute('data-change-state'), buttons: last?.querySelectorAll('button').length ?? -1 };
+        };
+        const rejected = await cardRun('Reject', 'The note was not made.');
+        check('permissions: at Manual, create_note waits on a card in its answer, titled with the note, and nothing is written yet', rejected.card && rejected.inRun && rejected.text.includes('Pollinators') && rejected.text.includes('Bees and hoverflies.') && !rejected.written);
+        check('permissions: Reject leaves the vault alone, the card says so, and the model reads that it was rejected', !files.has('Pollinators.md') && rejected.state === 'rejected' && rejected.buttons === 0 && rejected.reply.includes('rejected') && rejected.answered);
+        const applied = await cardRun('Apply', 'The note is made.');
+        check('permissions: Apply makes the note, and the card says Applied', files.get('Pollinators.md') === 'Bees and hoverflies.' && applied.state === 'applied' && /\bok"?\s*:\s*true/.test(applied.reply) && applied.answered);
+        // Each card is stored with its answer, in the conversation file (AlphainZ's agent_actions), so it outlives a restart.
+        const storedCards = () => {
+            const text = [...files.entries()].filter(([p]) => p.startsWith('Agent/.alphaino/conversations/')).map(([, body]) => body).find((body) => body.includes('MAKENOTE about pollinators'));
+            return text ? JSON.parse(text).runs.flatMap((one) => one.agent_actions ?? []).filter((one) => one.action_type === 'create_note') : [];
+        };
+        for (let i = 0; i < 50 && storedCards().map((one) => one.status).join(',') !== 'rejected,applied'; i += 1) await new Promise((r) => setTimeout(r, 30));
+        const cardsInFile = storedCards();
+        check(
+            'permissions: each card is stored with its answer in the conversation file (rejected, then applied with the tool’s result)',
+            cardsInFile.map((one) => one.status).join(',') === 'rejected,applied' && cardsInFile[1]?.result_data?.ok === true && cardsInFile.every((one) => one.proposed_data?.title === 'Pollinators'),
+        );
+        plugin.settings.permissions = { level: 'full_access', rules: { note_creation: 'always_apply', note_edits: 'always_apply', comments: 'always_apply' } };
         const runsBefore = rootR.querySelectorAll('.alphaino-run').length;
         await typeInto(rootR, 'Show STEPS please');
         rootR.querySelector('.alphaino-composer button[aria-label="Send message"]').click();
@@ -611,47 +780,241 @@ const server = http.createServer((req, res) => {
         if (process.env.DUMP_SKILL) require('node:fs').writeFileSync(process.env.DUMP_SKILL, rootT.outerHTML);
         check('skills: the step says which skill was loaded, and the answer follows', (skillRun?.textContent ?? '').includes('Loading skill: Obsidian Flavored Markdown') && (skillRun?.textContent ?? '').includes('A callout starts with'));
     }
-    // Comments: a thread written through the store shows in the comments view of the open note.
+    // Long chats (AlphainZ's compaction): a chat of 12 exchanges gets a 13th; once it is saved, the first 9 are
+    // summarized on the chat's model, a marker sits after the 9th, and the next question sends the summary in their
+    // place. DUMP_COMPACTION=<file> writes the chat with the summary card open.
+    if (reopened && globalThis.__protocol) {
+        const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+        const rootC = reopened.contentEl;
+        const LONG = 'Agent/.alphaino/conversations/0c0c0c0c-1111-4222-8333-444444444444.json';
+        const longId = '0c0c0c0c-1111-4222-8333-444444444444';
+        const exchange = (n) => ({
+            id: `long-${n}`, user_id: 'local', thread_id: longId, agent_name: 'alphaino', user_prompt: { content: `Question ${n} about bees` }, status: 'completed',
+            model_messages: [{ kind: 'response', parts: [{ part_kind: 'text', content: `Answer ${n}: bees do thing ${n}.` }] }],
+            model_name: 'fake-model', provider_name: 'Ollama', created_at: '2026-11-20T00:00:00.000Z', completed_at: '2026-11-20T00:00:01.000Z', consent_to_share: false,
+        });
+        files.set(LONG, JSON.stringify({
+            format: 'alphainz.conversation', version: 1, generator: { name: 'AlphainO', version: '0.0.1' },
+            thread: { id: longId, name: 'A long chat', createdAt: '2026-11-20T00:00:00.000Z', updatedAt: '2026-11-20T00:00:00.000Z', archivedAt: null, compaction: null },
+            messages: [], runs: Array.from({ length: 12 }, (_, i) => exchange(i + 1)), exportedBy: 'smoke', exportedAt: '2026-11-20T00:00:00.000Z',
+        }));
+        const stored = () => JSON.parse(files.get(LONG));
+        const notices = () => calls.filter((c) => c[0] === 'notice').map((c) => (typeof c[1] === 'string' ? c[1] : c[1]?.textContent ?? ''));
+        const ask = async (text, runs) => {
+            await typeInto(rootC, text);
+            rootC.querySelector('.alphaino-composer button[aria-label="Send message"]').click();
+            for (let i = 0; i < 200 && (rootC.querySelectorAll('.alphaino-run').length !== runs || rootC.querySelector('.alphaino-composer button[aria-label="Stop generating"]')); i += 1) await nap(20);
+        };
+        globalThis.__protocol({ action: 'alphaino', thread: longId });
+        for (let i = 0; i < 100 && rootC.querySelectorAll('.alphaino-run').length !== 12; i += 1) await nap(20);
+        check('long chats: a chat of 12 exchanges opens with no marker', rootC.querySelectorAll('.alphaino-run').length === 12 && !rootC.querySelector('.alphaino-compaction-marker'));
+        const seenBefore = seen.length;
+        const noticesBefore = notices().length;
+        await ask('Question 13 about bees', 13);
+        for (let i = 0; i < 200 && !stored().thread.compaction; i += 1) await nap(20);
+        const record = stored().thread.compaction;
+        const summaryRequest = seen.slice(seenBefore).find((r) => String(r.messages?.[0]?.content ?? '').startsWith('Summarize the earlier part'));
+        check('long chats: once the 13th is saved, the first 9 are summarized on the chat’s model', record?.throughRunId === 'long-9' && record?.runCount === 9 && stored().runs.length === 13 && summaryRequest?.model === 'fake-model');
+        const summaryInput = JSON.stringify(summaryRequest?.messages?.[1] ?? '');
+        check('long chats: the summary is asked with AlphainO’s prompt (note links kept) and no tools, over those 9 only', String(summaryRequest?.messages?.[0]?.content).includes('[[Note#Heading]] links') && String(summaryRequest?.messages?.[0]?.content).includes('Obsidian vault') && summaryInput.includes('Question 9 about bees') && !summaryInput.includes('Question 10 about bees') && !(summaryRequest?.tools?.length));
+        check('long chats: the runs stay as they were', JSON.stringify(stored().runs.slice(0, 12)) === JSON.stringify(Array.from({ length: 12 }, (_, i) => exchange(i + 1))));
+        await nap(50);
+        const said = notices().slice(noticesBefore).join(' | ');
+        check('long chats: a notice says how many were summarized and where to read them', said.includes('Compacted 9 earlier exchanges') && said.includes('Click the marker in the chat'));
+        const marker = rootC.querySelector('.alphaino-compaction-marker');
+        check('long chats: the marker sits right after the 9th exchange and says the model reads a summary', !!marker && marker.previousElementSibling?.id === 'run-long-9' && (marker.textContent ?? '').includes('9 earlier exchanges compacted — the model reads a summary of them instead') && rootC.querySelectorAll('.alphaino-compaction-marker').length === 1);
+        // The next question sends the summary in place of the 9.
+        const seenBefore2 = seen.length;
+        await ask('Question 14 about bees', 14);
+        const nextRequest = seen.slice(seenBefore2).find((r) => Array.isArray(r.tools) && r.tools.length > 0);
+        const nextSent = JSON.stringify(nextRequest?.messages ?? []);
+        check('long chats: the next question sends the summary right after the instructions, not the 9 exchanges', String(nextRequest?.messages?.[1]?.content ?? '').startsWith('[Summary of 9 earlier exchanges in this conversation') && nextSent.includes('what bees eat') && !nextSent.includes('Question 9 about bees') && nextSent.includes('Question 10 about bees') && nextSent.includes('Question 13 about bees'));
+        check('long chats: a later save keeps the summary', stored().runs.length === 14 && stored().thread.compaction?.throughRunId === 'long-9');
+        // The marker opens the summary as written.
+        rootC.querySelector('.alphaino-compaction-marker button')?.click();
+        await nap(40);
+        const card = () => rootC.querySelector('.alphaino-compaction-card');
+        check('long chats: the marker opens the summary card: the summary as written, what it means, Keep and Discard summary', !!card() && (card().textContent ?? '').includes('Summary of 9 earlier exchanges') && (card().textContent ?? '').includes(record?.summary ?? '?') && (card().textContent ?? '').includes('They stay here in full, and your notes do not change.') && [...card().querySelectorAll('button')].map((b) => b.textContent).join('|') === 'Keep|Discard summary');
+        if (process.env.DUMP_COMPACTION) require('node:fs').writeFileSync(process.env.DUMP_COMPACTION, rootC.outerHTML);
+        [...card().querySelectorAll('button')].find((b) => b.textContent === 'Keep').click();
+        await nap(40);
+        check('long chats: Keep puts the card away and keeps the summary', !card() && !!stored().thread.compaction);
+        // Turned off in the settings: the marker says the summary is not used, and the question goes without it.
+        plugin.prefs.set('contextCompactionEnabled', false);
+        await nap(40);
+        check('long chats: with compaction off the marker says the summary is not used', (rootC.querySelector('.alphaino-compaction-marker')?.textContent ?? '').includes('the summary is not used while automatic compaction is off'));
+        const seenBefore3 = seen.length;
+        await ask('Question 15 about bees', 15);
+        const offSent = JSON.stringify(seen.slice(seenBefore3).find((r) => Array.isArray(r.tools) && r.tools.length > 0)?.messages ?? []);
+        check('long chats: with compaction off a question sends the last 10 exchanges and no summary', !offSent.includes('[Summary of') && !offSent.includes('Question 4 about bees') && offSent.includes('Question 5 about bees') && offSent.includes('Question 14 about bees') && stored().thread.compaction?.throughRunId === 'long-9');
+        rootC.querySelector('.alphaino-compaction-marker button')?.click();
+        await nap(40);
+        check('long chats: the card says where to turn it back on', (card()?.textContent ?? '').includes('Automatic compaction is off in Settings → AlphainO → Long Conversations'));
+        plugin.prefs.set('contextCompactionEnabled', true);
+        await nap(40);
+        // Discard: the summary is gone from the file and the chat; the next answer writes a new one from the originals.
+        [...card().querySelectorAll('button')].find((b) => b.textContent === 'Discard summary').click();
+        for (let i = 0; i < 100 && (stored().thread.compaction || card()); i += 1) await nap(20);
+        check('long chats: Discard summary removes it from the file and the chat', stored().thread.compaction === null && !card() && !rootC.querySelector('.alphaino-compaction-marker') && stored().runs.length === 15);
+        const seenBefore4 = seen.length;
+        await ask('Question 16 about bees', 16);
+        for (let i = 0; i < 200 && !stored().thread.compaction; i += 1) await nap(20);
+        const discardedSent = JSON.stringify(seen.slice(seenBefore4).find((r) => Array.isArray(r.tools) && r.tools.length > 0)?.messages ?? []);
+        check('long chats: after discarding, the next question goes without it and a new summary is written from the originals', !discardedSent.includes('[Summary of') && stored().thread.compaction?.throughRunId === 'long-12' && stored().thread.compaction?.runCount === 12 && JSON.stringify(seen.slice(seenBefore4).find((r) => String(r.messages?.[0]?.content ?? '').startsWith('Summarize'))?.messages?.[1] ?? '').includes('Question 1 about bees'));
+        // A summary whose last exchange is not in the chat (an edited question replaced it) is marked at the top.
+        const moved = stored();
+        moved.thread.compaction = { ...moved.thread.compaction, throughRunId: 'gone' };
+        moved.thread.updatedAt = new Date().toISOString();
+        files.set(LONG, JSON.stringify(moved));
+        globalThis.__protocol({ action: 'alphaino', thread: 'cut-off-chat' });
+        for (let i = 0; i < 100 && rootC.querySelectorAll('.alphaino-run').length === 16; i += 1) await nap(20);
+        globalThis.__protocol({ action: 'alphaino', thread: longId });
+        for (let i = 0; i < 100 && rootC.querySelectorAll('.alphaino-run').length !== 16; i += 1) await nap(20);
+        await nap(40);
+        const top = rootC.querySelector('.alphaino-compaction-marker');
+        check('long chats: a summary whose last exchange is gone is marked at the top', !!top && top.parentElement?.firstElementChild === top && rootC.querySelectorAll('.alphaino-compaction-marker').length === 1);
+        // The view is closed while the summary is being written (the review's case): the reopened chat has it, the next
+        // question sends it, and no save erases it.
+        rootC.querySelector('.alphaino-compaction-marker button')?.click();
+        await nap(40);
+        [...(card()?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Discard summary')?.click();
+        for (let i = 0; i < 100 && stored().thread.compaction; i += 1) await nap(20);
+        globalThis.__slowSummary = true;
+        const summariesBefore = seen.filter((r) => String(r.messages?.[0]?.content ?? '').startsWith('Summarize')).length;
+        await ask('Question 17 about bees', 17);
+        for (let i = 0; i < 100 && seen.filter((r) => String(r.messages?.[0]?.content ?? '').startsWith('Summarize')).length === summariesBefore; i += 1) await nap(10);
+        const noneWhenClosed = stored().thread.compaction === null;
+        await reopened.onClose();
+        for (let i = 0; i < 200 && !stored().thread.compaction; i += 1) await nap(20);
+        globalThis.__slowSummary = false;
+        reopened = views['alphaino-chat']({});
+        await reopened.onOpen();
+        const rootD = reopened.contentEl;
+        for (let i = 0; i < 100 && rootD.querySelectorAll('.alphaino-run').length !== 17; i += 1) await nap(20);
+        await nap(40);
+        const markerD = rootD.querySelector('.alphaino-compaction-marker');
+        // The 13th exchange was asked here, so its id is a new one.
+        const thirteenth = stored().runs[12]?.id;
+        check('long chats: closed while the summary was written, the reopened chat shows it after the 13th exchange', noneWhenClosed && !!thirteenth && stored().thread.compaction?.throughRunId === thirteenth && markerD?.previousElementSibling?.id === `run-${thirteenth}`);
+        const seenBefore5 = seen.length;
+        await typeInto(rootD, 'Question 18 about bees');
+        rootD.querySelector('.alphaino-composer button[aria-label="Send message"]').click();
+        for (let i = 0; i < 200 && (rootD.querySelectorAll('.alphaino-run').length !== 18 || rootD.querySelector('.alphaino-composer button[aria-label="Stop generating"]')); i += 1) await nap(20);
+        await nap(60);
+        const afterClose = seen.slice(seenBefore5).find((r) => Array.isArray(r.tools) && r.tools.length > 0);
+        const summariesAfter = seen.filter((r) => String(r.messages?.[0]?.content ?? '').startsWith('Summarize')).length;
+        check('long chats: …and the next question sends it, its saves keep it, and it is not paid for twice', String(afterClose?.messages?.[1]?.content ?? '').startsWith('[Summary of 13 earlier exchanges') && stored().thread.compaction?.throughRunId === thirteenth && stored().runs.length === 18 && summariesAfter === summariesBefore + 1);
+        // Closed and opened again at once (a pop-out) while the summary is written: the new view takes it when it is stored.
+        rootD.querySelector('.alphaino-compaction-marker button')?.click();
+        await nap(40);
+        [...(rootD.querySelector('.alphaino-compaction-card')?.querySelectorAll('button') ?? [])].find((b) => b.textContent === 'Discard summary')?.click();
+        for (let i = 0; i < 100 && stored().thread.compaction; i += 1) await nap(20);
+        globalThis.__slowSummary = true;
+        const summariesBefore2 = seen.filter((r) => String(r.messages?.[0]?.content ?? '').startsWith('Summarize')).length;
+        await typeInto(rootD, 'Question 19 about bees');
+        rootD.querySelector('.alphaino-composer button[aria-label="Send message"]').click();
+        for (let i = 0; i < 200 && seen.filter((r) => String(r.messages?.[0]?.content ?? '').startsWith('Summarize')).length === summariesBefore2; i += 1) await nap(10);
+        const noneAtPopOut = stored().thread.compaction === null;
+        await reopened.onClose();
+        reopened = views['alphaino-chat']({});
+        await reopened.onOpen();
+        const rootE = reopened.contentEl;
+        for (let i = 0; i < 200 && !stored().thread.compaction; i += 1) await nap(20);
+        globalThis.__slowSummary = false;
+        await nap(60);
+        const nineteenthCut = stored().runs[14]?.id;
+        const markerE = rootE.querySelector('.alphaino-compaction-marker');
+        check('long chats: opened again at once while the summary was written, the new view takes it when it is stored', noneAtPopOut && stored().runs.length === 19 && stored().thread.compaction?.throughRunId === nineteenthCut && markerE?.previousElementSibling?.id === `run-${nineteenthCut}`);
+    }
+    // Comments: a thread written through the store shows in the comments list of the open note, drawn as Orbit's
+    // discussion (avatar, name, time, hover actions), and can be edited, answered, liked and deleted there.
     globalThis.__beesText = noteText;
+    const commentPause = (ms) => new Promise((r) => setTimeout(r, ms));
     const commentsView = views['alphaino-comments']?.({});
     check('comments: the comments view is registered', !!commentsView);
     if (commentsView) {
         await commentsView.onOpen();
-        await new Promise((r) => setTimeout(r, 30));
+        await commentPause(30);
         const anchor = plugin.anchorFor('Biology/Bees.md', noteText, noteText.indexOf('Bees dance'), noteText.indexOf('Bees dance') + 'Bees dance to say'.length);
-        await plugin.comments.addThread({ actor: 'user', anchor, text: 'Is this from von Frisch?' });
-        await new Promise((r) => setTimeout(r, 60));
-        const cards = commentsView.contentEl.querySelectorAll('.alphaino-thread');
-        check('comments: the new thread shows on the open note, with its passage', cards.length === 1 && cards[0].textContent.includes('Bees dance to say') && cards[0].textContent.includes('Is this from von Frisch?'));
+        const first = await plugin.comments.addThread({ actor: 'user', anchor, text: 'Is this from von Frisch?' });
+        await commentPause(80);
+        const card = (id) => commentsView.contentEl.querySelector(`[data-thread="${id}"]`);
+        const rowOf = (id) => commentsView.contentEl.querySelector(`.alphaino-discussion-comment[data-comment-id="${id}"]`);
+        const action = (id, label) => [...(rowOf(id)?.querySelectorAll('.alphaino-discussion-actions button') ?? [])].find((b) => b.getAttribute('aria-label') === label);
+        check('comments: the new thread shows on the open note, with its passage and its comment row', !!card(first.root.id) && card(first.root.id).querySelector('.alphaino-comments-card-quote')?.textContent.includes('Bees dance to say') && (rowOf(first.root.id)?.textContent ?? '').includes('Is this from von Frisch?') && !!rowOf(first.root.id)?.querySelector('.alphaino-person'));
         const eventFiles = [...files.keys()].filter((f) => f.startsWith('Agent/.alphaino/comments/'));
         check('comments: one Orbit event file under Agent/.alphaino/comments/<month>/', eventFiles.length === 1 && /comments\/\d{4}-\d{2}\/[0-9a-f-]{36}\.json$/.test(eventFiles[0]));
-        // The Unresolved / All switch says which is on; the rail has a tick per thread shown.
-        const switchButtons = [...commentsView.contentEl.querySelectorAll('.alphaino-segmented button')];
-        check('comments: the switch marks the option that is on', switchButtons.length === 2 && switchButtons[0].getAttribute('aria-pressed') === 'true' && switchButtons[1].getAttribute('aria-pressed') === 'false' && switchButtons[0].classList.contains('is-active'));
+        const filterButtons = [...commentsView.contentEl.querySelectorAll('.alphaino-comments-filter [role="radio"]')];
+        check('comments: Unresolved / Resolved / All, with the one that is on marked', filterButtons.length === 3 && filterButtons[0].getAttribute('aria-checked') === 'true' && filterButtons[0].classList.contains('is-active'));
+        check('comments: a comment row offers Like, Dislike, Reply, Edit, Mark as resolved and More actions', ['Like', 'Dislike', 'Reply', 'Edit', 'Mark as resolved', 'More actions'].every((label) => !!action(first.root.id, label)));
+        // Edit (the owner's request): the pencil swaps the text for a composer holding it; Save comment writes it.
+        action(first.root.id, 'Edit').click();
+        await commentPause(40);
+        const editBox = rowOf(first.root.id)?.querySelector('.alphaino-discussion-edit textarea');
+        check('comments: Edit opens a composer holding the comment’s text', !!editBox && editBox.value === 'Is this from von Frisch?');
+        if (editBox) {
+            editBox.value = 'Is this from Karl von Frisch’s 1967 book?';
+            editBox.dispatchEvent(new w.Event('input', { bubbles: true }));
+            [...rowOf(first.root.id).querySelectorAll('.alphaino-discussion-edit button')].find((b) => b.textContent.includes('Save comment'))?.click();
+            await commentPause(80);
+        }
+        const editedRecord = plugin.comments.record(first.root.id);
+        check('comments: Save comment writes the new text, and the row says Edited', editedRecord?.text === 'Is this from Karl von Frisch’s 1967 book?' && (rowOf(first.root.id)?.textContent ?? '').includes('Karl von Frisch') && !!rowOf(first.root.id)?.querySelector('.alphaino-discussion-edited'));
+        // Reply from the row: the composer moves under it; Send posts the answer.
+        action(first.root.id, 'Reply').click();
+        await commentPause(40);
+        const replyBox = card(first.root.id)?.querySelector('.alphaino-discussion-editor textarea');
+        if (replyBox) {
+            replyBox.value = 'Yes, in The Dance Language and Orientation of Bees.';
+            replyBox.dispatchEvent(new w.Event('input', { bubbles: true }));
+            card(first.root.id).querySelector('.alphaino-discussion-post')?.click();
+            await commentPause(80);
+        }
+        const replyRecord = plugin.comments.thread(first.root.id)?.replies[0];
+        check('comments: Reply then Send posts an answer under the comment', replyRecord?.text === 'Yes, in The Dance Language and Orientation of Bees.' && !!rowOf(replyRecord?.id ?? '')?.classList.contains('is-reply'));
+        // Like: a pill with the count appears under the text.
+        action(first.root.id, 'Like')?.click();
+        await commentPause(60);
+        check('comments: Like leaves a pill with its count', plugin.comments.reactions(first.root.id, 'user').own === 'like' && (rowOf(first.root.id)?.querySelector('.alphaino-discussion-reaction')?.textContent ?? '').includes('1'));
         const anchor2 = plugin.anchorFor('Biology/Bees.md', noteText, 0, 4);
         const second = await plugin.comments.addThread({ actor: 'user', anchor: anchor2, text: 'A second comment' });
-        const reply = await plugin.comments.reply({ actor: 'user', threadId: second.root.id, text: 'A reply to delete' });
-        await new Promise((r) => setTimeout(r, 60));
+        const reply = await plugin.comments.reply({ actor: 'alphaino', threadId: second.root.id, text: 'A reply to delete' });
+        await commentPause(80);
         const marks = commentsView.contentEl.querySelectorAll('.alphaino-comment-rail .conversation-rail-mark');
         check('comments: one tick per thread on the rail, beside the list', marks.length === 2 && !!commentsView.contentEl.querySelector('.alphaino-comments-body.has-rail'));
-        // Delete a reply, then the whole thread from its first comment; Undo brings the thread back.
-        const card2 = () => commentsView.contentEl.querySelector(`[data-thread="${second.root.id}"]`);
-        card2()?.querySelectorAll('.alphaino-comment-delete')[1]?.click();
-        await new Promise((r) => setTimeout(r, 60));
-        check('comments: a reply’s delete removes just that reply', !!card2() && !(card2()?.textContent ?? '').includes('A reply to delete') && (card2()?.textContent ?? '').includes('A second comment') && plugin.comments.thread(second.root.id)?.replies.find((x) => x.id === reply.id)?.deleted === true);
-        const noticesBefore = calls.filter((c) => c[0] === 'notice').length;
-        card2()?.querySelector('.alphaino-comment-delete')?.click();
-        await new Promise((r) => setTimeout(r, 60));
-        const deletedNotice = calls.filter((c) => c[0] === 'notice').slice(noticesBefore).pop()?.[1];
-        check('comments: the first comment’s delete removes the thread, with Undo in the notice', !card2() && commentsView.contentEl.querySelectorAll('.alphaino-comment-rail .conversation-rail-mark').length === 1 && !!deletedNotice?.querySelector?.('.alphaino-notice-undo'));
-        deletedNotice?.querySelector('.alphaino-notice-undo')?.click();
-        await new Promise((r) => setTimeout(r, 80));
-        check('comments: Undo brings the thread back', !!card2() && (card2()?.textContent ?? '').includes('A second comment'));
+        // Delete from ⋯ (the assistant's reply: the user's vault): the row says Deleted · Undo; Undo brings it back.
+        const chooseFrom = (id, title) => {
+            menus.length = 0;
+            action(id, 'More actions')?.click();
+            const item = menus.pop()?.items.find((entry) => entry.title === title);
+            item?.run?.();
+            return Boolean(item);
+        };
+        const chose = chooseFrom(reply.id, 'Delete');
+        await commentPause(80);
+        check('comments: ⋯ → Delete leaves Deleted · Undo where the reply was', chose && plugin.comments.record(reply.id)?.deleted === true && !!rowOf(reply.id)?.querySelector('.alphaino-discussion-undo'));
+        rowOf(reply.id)?.querySelector('.alphaino-discussion-undo')?.click();
+        await commentPause(80);
+        check('comments: Undo brings the reply back', plugin.comments.record(reply.id)?.deleted === false && (rowOf(reply.id)?.textContent ?? '').includes('A reply to delete'));
+        // Delete permanently asks inline first, then a receipt hides the whole thread; Undo removes the receipt.
+        chooseFrom(second.root.id, 'Delete permanently');
+        await commentPause(60);
+        const confirmBox = card(second.root.id)?.querySelector('.alphaino-discussion-confirm');
+        check('comments: Delete permanently asks first, saying the reply goes too', !!confirmBox && confirmBox.textContent.includes('its reply'));
+        confirmBox?.querySelector('.alphaino-discussion-confirm-delete')?.click();
+        await commentPause(100);
+        const receipts = [...files.keys()].filter((f) => f.startsWith('Agent/.alphaino/comments/purged/'));
+        check('comments: a deletion receipt hides the thread (its events stay)', receipts.length === 1 && !plugin.comments.thread(second.root.id) && !!plugin.comments.anyRecord(second.root.id));
+        const ghostUndo = card(second.root.id)?.querySelector('.alphaino-discussion-undo');
+        check('comments: the gone thread keeps an Undo row for a moment', !!ghostUndo);
+        ghostUndo?.click();
+        await commentPause(100);
+        check('comments: Undo removes the receipt and the thread is back', !!plugin.comments.thread(second.root.id) && [...files.keys()].filter((f) => f.startsWith('Agent/.alphaino/comments/purged/')).length === 0);
         if (process.env.DUMP_COMMENTS) require('node:fs').writeFileSync(process.env.DUMP_COMMENTS, commentsView.contentEl.outerHTML);
         if (process.env.DUMP_COMMENTS_PEEK) {
             // The pointer on the rail: the card previews the nearest thread (no layout here, so the first).
             commentsView.contentEl.querySelector('.alphaino-comment-rail .conversation-rail-marks')?.dispatchEvent(new w.MouseEvent('pointerenter', { clientY: 0 }));
-            await new Promise((r) => setTimeout(r, 50));
+            await commentPause(50);
             require('node:fs').writeFileSync(process.env.DUMP_COMMENTS_PEEK, commentsView.contentEl.outerHTML);
         }
         await commentsView.onClose();
@@ -665,10 +1028,34 @@ const server = http.createServer((req, res) => {
         await new Promise((r) => setTimeout(r, 300));
         const page = tab.containerEl.querySelector('[data-testid="alphaino-settings"]');
         check('settings: the model settings and the native sections draw', !!page && tab.containerEl.querySelectorAll('.setting-item-heading').length >= 2 && tab.containerEl.querySelectorAll('select').length >= 2);
+        // Long Conversations: AlphainZ's four rows on its prefs and defaults.
+        const longHeading = [...tab.containerEl.querySelectorAll('[role="heading"]')].find((h) => h.textContent === 'Long Conversations');
+        const compactBox = tab.containerEl.querySelector('input[aria-label="Compact old exchanges automatically"]');
+        const afterSelect = tab.containerEl.querySelector('select[aria-label="Compact after this many exchanges"]');
+        const sizeSelect = tab.containerEl.querySelector('select[aria-label="Compact sooner above this size"]');
+        const trimBox = tab.containerEl.querySelector('input[aria-label="Trim tool detail from old turns"]');
+        check('settings: Long Conversations has AlphainZ’s four rows, on its defaults', !!longHeading && compactBox?.checked === true && afterSelect?.value === '10' && sizeSelect?.value === '80000' && trimBox?.checked === true && afterSelect?.options.length === 5 && sizeSelect?.options.length === 5);
+        compactBox?.click();
+        await new Promise((r) => setTimeout(r, 30));
+        const offNow = plugin.prefs.get('contextCompactionEnabled') === false && tab.containerEl.querySelector('select[aria-label="Compact after this many exchanges"]')?.disabled === true && tab.containerEl.querySelector('select[aria-label="Compact sooner above this size"]')?.disabled === true;
+        tab.containerEl.querySelector('input[aria-label="Compact old exchanges automatically"]')?.click();
+        await new Promise((r) => setTimeout(r, 30));
+        check('settings: turning compaction off sets the pref and greys out its two sizes; on again restores them', offNow && plugin.prefs.get('contextCompactionEnabled') === true && tab.containerEl.querySelector('select[aria-label="Compact after this many exchanges"]')?.disabled === false);
+        const afterNow = tab.containerEl.querySelector('select[aria-label="Compact after this many exchanges"]');
+        afterNow.value = '6';
+        afterNow.dispatchEvent(new w.Event('change', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 30));
+        const pickedSix = plugin.prefs.get('contextCompactionAfterRuns') === 6;
+        tab.containerEl.querySelector('input[aria-label="Trim tool detail from old turns"]')?.click();
+        await new Promise((r) => setTimeout(r, 30));
+        check('settings: choosing 6 exchanges and unticking the trim set their prefs', pickedSix && plugin.prefs.get('contextPruneOldToolDetail') === false);
+        plugin.prefs.set('contextCompactionAfterRuns', 10);
+        plugin.prefs.set('contextPruneOldToolDetail', true);
         if (process.env.DUMP_SETTINGS) require('node:fs').writeFileSync(process.env.DUMP_SETTINGS, tab.containerEl.outerHTML);
         tab.hide();
     }
     await (reopened ?? view).onClose();
     await plugin.onunload();
     server.close();
-})().catch((error) => { console.error('SMOKE ERROR', error); process.exitCode = 1; server.close(); });
+    zoteroServer.close();
+})().catch((error) => { console.error('SMOKE ERROR', error); process.exitCode = 1; server.close(); zoteroServer.close(); });

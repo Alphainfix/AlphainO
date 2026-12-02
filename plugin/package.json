@@ -1,6 +1,6 @@
 {
   "name": "alphaino",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "AlphainO: the AlphainZ research assistant inside Obsidian.",
   "private": true,
   "type": "module",

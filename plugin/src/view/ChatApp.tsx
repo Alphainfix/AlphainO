@@ -26,6 +26,10 @@ import {
 import type AlphainOPlugin from '../main';
 import type { Conversation } from '../store/conversations';
 import { answerText, newRun, runTurn, type RunWarning, type TurnState } from '../agent/runTurn';
+import { compactionInUse, firstRequestInputTokens, maybeCompactConversation, type CompactionHost } from '../agent/compaction';
+import { modelContextWindow } from '@beaver/agent-llm/modelTuning';
+import type { ThreadCompaction } from '@beaver/agent-llm/threadCompaction';
+import { CompactionMarker, CompactionSummaryCard } from './CompactionMarker';
 import { PANDA_ICON } from '../icon';
 import { t, tn } from '../i18n';
 import { Icon } from './Icon';
@@ -60,7 +64,11 @@ import {
 import { groupStreamUnits, planRunStream, summarizeGroup, type StreamUnit } from '@beaver/agent-ui/conversation/workStream';
 import { buildTurns } from './turns';
 import { prepareAnswerMarkdown } from './markdownFixes';
-import { attachedNotesOf, imagesOf, openNoteOf, quoteOf, type AttachedImage, type QuestionContext, type Quote } from '../agent/quote';
+import { attachedNotesOf, filesOf, imagesOf, openNoteOf, quoteOf, type AttachedImage, type QuestionContext, type Quote } from '../agent/quote';
+import { READABLE_KINDS, attachPath, formatOf, insideVault, loadPicture, onThisComputer, pathOfFile, readBytes, savePasted, vaultPathOf, MAX_FILE_BYTES, MAX_IMAGE_BYTES, type AttachedFile } from '../files/attachments';
+import { isExcludedPath } from '../search/paths';
+import { ChangeCards } from './ChangeCards';
+import { changesOf } from '../permissions/records';
 import { AlertCircleIcon, AlertIcon, ArrowDownIcon, RepeatIcon, BulletListIcon, CancelIcon, ChattingIcon, HighlighterIcon, EditIcon, Icon as SharedIcon, MoreHorizontalIcon, PlusSignIcon, SettingsIcon, StopIcon, ViewIcon } from '@beaver/agent-ui/icons';
 import MenuButton from '@beaver/agent-ui/primitives/MenuButton';
 import type { MenuItem } from '@beaver/agent-ui/primitives/ContextMenu';
@@ -75,7 +83,7 @@ import { EMPTY_DRAFT, draftKey, type ChatDraft } from './drafts';
 import { confirmInModal, promptInModal } from '../settings/confirm';
 import { chatMarkdown } from './chatContent';
 import type { EditorContextSnapshot, EditorSelection } from '../context/editorContext';
-import { AddNotesButton, ImageChip, MAX_SHOWN_NOTES, NoteChip, OverflowChip, SelectionChip } from './chips';
+import { AddNotesButton, FileChip, ImageChip, MAX_SHOWN_NOTES, NoteChip, OverflowChip, SelectionChip } from './chips';
 
 /** Input tokens a chat must resend with every message before it counts as long (AlphainZ's LONG_CHAT_INPUT_TOKENS). */
 const LONG_CHAT_INPUT_TOKENS = 100_000;
@@ -85,10 +93,8 @@ const LONG_CHAT_INPUT_TOKENS = 100_000;
  * (instructions, history and the question), as AlphainZ measures it; null otherwise.
  */
 function longChatInputTokens(run: AgentRun | undefined): number | null {
-    const usage = run?.total_usage as { model_requests?: Array<{ input_tokens?: number }>; requests?: number; input_tokens?: number } | undefined;
-    if (!usage) return null;
-    const first = usage.model_requests?.[0]?.input_tokens ?? (usage.requests === 1 ? usage.input_tokens : undefined);
-    return typeof first === 'number' && first > LONG_CHAT_INPUT_TOKENS ? first : null;
+    const first = firstRequestInputTokens(run?.total_usage);
+    return first !== null && first > LONG_CHAT_INPUT_TOKENS ? first : null;
 }
 
 /** The answer itself, without the narration on the way to it (AlphainZ's finalAnswerText), else all of its text. */
@@ -141,6 +147,17 @@ function formatTokens(total: number): string {
     return `${(total / 1_000_000).toFixed(1)}M`;
 }
 
+/** A notice with a title over a sentence (AlphainZ's info popup with a title and text), shown for five seconds. */
+function notice(title: string, text: string): void {
+    const doc = typeof activeDocument !== 'undefined' ? activeDocument : document;
+    const fragment = doc.createDocumentFragment();
+    const heading = doc.createElement('div');
+    heading.className = 'alphaino-notice-title';
+    heading.textContent = title;
+    fragment.append(heading, text);
+    new Notice(fragment, 5000);
+}
+
 /** How far from the end the view may be before the scroll-down button shows (AlphainZ's BOTTOM_THRESHOLD). */
 const BOTTOM_THRESHOLD = 120;
 
@@ -164,13 +181,52 @@ function selectionKey(selection: EditorSelection | null): string {
     return selection ? `${selection.path}\u0000${selection.from}\u0000${selection.to}\u0000${selection.text.length}` : '';
 }
 
+/**
+ * An attached file's chip: a picture on this computer shows on its card (read into a blob: outside files have no
+ * vault URL); a file attached on another computer says so. A file in the vault opens on click.
+ */
+function AttachedFileChip(props: { plugin: AlphainOPlugin; file: AttachedFile; onRemove?: () => void; onRemoveAll?: () => void }) {
+    const { plugin, file } = props;
+    const elsewhere = !onThisComputer(file, plugin.thisDevice());
+    const [source, setSource] = useState<string | undefined>(() =>
+        file.kind === 'vault' && file.format === 'image' && insideVault(file.path) ? plugin.app.vault.adapter.getResourcePath(file.path) : undefined,
+    );
+    useEffect(() => {
+        if (file.format !== 'image' || file.kind === 'vault' || elsewhere) return;
+        let url: string | null = null;
+        let cancelled = false;
+        void readBytes(plugin.app, file)
+            .then((bytes) => {
+                if (cancelled) return;
+                url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: file.mimeType }));
+                setSource(url);
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+            if (url) URL.revokeObjectURL(url);
+        };
+    }, [plugin, file, elsewhere]);
+    return (
+        <FileChip
+            file={file}
+            source={source}
+            elsewhere={elsewhere}
+            onOpen={file.kind === 'vault' ? () => void plugin.app.workspace.openLinkText(file.path, '', true) : undefined}
+            onRemove={props.onRemove}
+            onRemoveAll={props.onRemoveAll}
+        />
+    );
+}
+
 /** What a sent question carried, as chips at the top of it (AlphainZ's request chips). */
 function RequestChips({ run, plugin }: { run: AgentRun; plugin: AlphainOPlugin }) {
     const note = openNoteOf(run.user_prompt);
     const notes = attachedNotesOf(run.user_prompt).filter((path) => path !== note);
     const quote = quoteOf(run.user_prompt);
     const images = imagesOf(run.user_prompt);
-    if (!note && notes.length === 0 && !quote && images.length === 0) return null;
+    const files = filesOf(run.user_prompt);
+    if (!note && notes.length === 0 && !quote && images.length === 0 && files.length === 0) return null;
     const open = (path: string) => void plugin.openNote(path);
     return (
         <div className="alphaino-request-chips display-flex flex-wrap gap-col-3 gap-row-2 mb-2">
@@ -181,6 +237,9 @@ function RequestChips({ run, plugin }: { run: AgentRun; plugin: AlphainOPlugin }
             <OverflowChip paths={notes.slice(MAX_SHOWN_NOTES)} />
             {images.map((image) => (
                 <ImageChip key={image.path} image={image} source={plugin.app.vault.adapter.getResourcePath(image.path)} />
+            ))}
+            {files.map((file) => (
+                <AttachedFileChip key={file.id} plugin={plugin} file={file} />
             ))}
             {quote ? <SelectionChip quote={quote} onReveal={(q) => void plugin.revealQuote(q)} /> : null}
         </div>
@@ -368,6 +427,8 @@ function RunBlock(props: {
     const { plugin, run, warnings, onDismissWarning, retrying, live, last, onAsk, canEdit, editing, onEdit, onResend, laterCount, onRetry, lastEventAt, mode = 'collapsed' } = props;
     // The follow-up questions can be put away (AlphainZ's dismiss), for as long as the chat is open.
     const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
+    // The changes this answer was stored with (after a restart, or from another computer): its cards come back.
+    const storedChanges = useMemo(() => changesOf(run), [run]);
     const sourcePath = plugin.app.workspace.getActiveFile()?.path ?? '';
     const answer = answerText(run);
 
@@ -441,6 +502,8 @@ function RunBlock(props: {
             <div className="alphaino-answer display-flex flex-col gap-1">
                 {/* AlphainZ's one rhythm between the work and the answer (ModelMessagesView's gap-4). */}
                 {blocks.some(Boolean) ? <div className="display-flex flex-col gap-4 alphaino-stream">{blocks}</div> : null}
+                {/* Changes waiting for the user (Settings → Permissions): Apply or Reject on each card. */}
+                <ChangeCards threadId={run.thread_id} runId={run.id} stored={storedChanges} />
                 {live ? <RunStatusRow run={run} results={results} lastEventAt={lastEventAt ?? Date.now()} retrying={retrying ?? null} /> : null}
                 {/* Warnings come right under the answer, before an error or interruption card (AlphainZ's AgentRunView). */}
                 {(warnings ?? []).length > 0 ? (
@@ -518,6 +581,8 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
     const [commentOffer, setCommentOffer] = useState<{ threadId: string; quote: Quote; text: string; failed?: boolean } | null>(null);
     // Chats whose long-chat notice was put away this session.
     const [longChatDismissed, setLongChatDismissed] = useState<ReadonlySet<string>>(() => new Set());
+    // The chat whose summary card is open (AlphainZ's popup from the compaction marker), or null.
+    const [summaryCardFor, setSummaryCardFor] = useState<string | null>(null);
     // Warnings put away: by id, or (a notice) by what it says, for the rest of the session (AlphainZ's dismissWarning).
     const [dismissedWarnings, setDismissedWarnings] = useState<ReadonlySet<string>>(() => new Set());
     // "Explain" that opened the chat: its passage and question are sent on their own, the message box left as it was.
@@ -563,6 +628,8 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
     const [attachedNotes, setAttachedNotes] = useState<string[]>(() => boot.draft.notes);
     // Images pasted or dropped into the message box.
     const [attachedImages, setAttachedImages] = useState<AttachedImage[]>(() => boot.draft.images);
+    // Files dragged or pasted into the message box (since 11-30): outside files by their address, pasted pictures kept on this computer.
+    const [attachedFiles, setAttachedFiles] = useState<AttachedFile[]>(() => boot.draft.files ?? []);
     // The question being edited, by run id.
     const [editingRun, setEditingRun] = useState<string | null>(null);
 
@@ -579,11 +646,12 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
     }, []);
     // What is in the message box now, parked with the conversation when the chat leaves it.
     const draftRef = useRef<ChatDraft>(EMPTY_DRAFT);
-    draftRef.current = { text: input, notes: attachedNotes, images: attachedImages, quote };
+    draftRef.current = { text: input, notes: attachedNotes, images: attachedImages, files: attachedFiles, quote };
     const applyDraft = useCallback((draft: ChatDraft) => {
         setInput(draft.text);
         setAttachedNotes(draft.notes);
         setAttachedImages(draft.images);
+        setAttachedFiles(draft.files ?? []);
         setQuote(draft.quote);
     }, []);
     const controllerRef = useRef<AbortController | null>(null);
@@ -632,6 +700,8 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
     );
     // The question rail beside the conversation (Settings → Conversation view, as in AlphainZ).
     const railOn = useMemo(() => plugin.prefs.get('conversationRail') !== false, [plugin, settingsVersion]);
+    // Whether requests carry a chat's summary (Settings → Long Conversations): the marker and the card say which.
+    const summaryInUse = useMemo(() => compactionInUse((key) => plugin.prefs.get(key)), [plugin, settingsVersion]);
 
     // The passage on offer: one handed over explicitly, else the live selection unless it was taken off.
     const liveSelection =
@@ -642,12 +712,13 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
         setQuote(null);
         setDismissedSelection(selectionKey(plugin.editorContext.current.selection));
     }, [plugin]);
-    const removableCount = attachedNotes.length + attachedImages.length + (offeredQuote ? 1 : 0);
+    const removableCount = attachedNotes.length + attachedImages.length + attachedFiles.length + (offeredQuote ? 1 : 0);
     const removeAll =
         removableCount > 1
             ? () => {
                   setAttachedNotes([]);
                   setAttachedImages([]);
+                  setAttachedFiles([]);
                   removeSelection();
               }
             : undefined;
@@ -719,7 +790,10 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
             .then((fresh) => {
                 if (cancelled || controllerRef.current || conversationRef.current.id !== id) return;
                 if (!fresh || fresh.archivedAt) setConversation(blankConversation());
-                else if (fresh.updatedAt !== conversationRef.current.updatedAt) setConversation(withInterruptedRuns(fresh));
+                // A summary written meanwhile (here, or on another computer) leaves updatedAt as it was.
+                else if (fresh.updatedAt !== conversationRef.current.updatedAt || (fresh.compaction?.createdAt ?? null) !== (conversationRef.current.compaction?.createdAt ?? null)) {
+                    setConversation(withInterruptedRuns(fresh));
+                }
             })
             .catch(() => {});
         return () => {
@@ -815,9 +889,61 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
         }
     }, [plugin]);
 
-    const send = useCallback(async (asked?: string, replay?: { base: Conversation; context: QuestionContext }) => {
+    /**
+     * What the summary pass reads and writes (AlphainZ's maybeCompactThread with its database and the open thread's
+     * atom): the chat's file, and the chat on screen when it is the one summarized.
+     */
+    const compactionHost = useMemo<CompactionHost>(
+        () => ({
+            pref: (key) => plugin.prefs.get(key),
+            contextWindow: () => {
+                const built = plugin.buildProvider();
+                return built.ok ? modelContextWindow(built.providerId, built.model) : undefined;
+            },
+            provider: () => {
+                const built = plugin.buildProvider();
+                return built.ok ? built.provider : null;
+            },
+            load: (id) => plugin.conversations.load(id),
+            store: (id, record, onlyIfStill) => plugin.conversations.setCompaction(id, record, onlyIfStill),
+            compacted: (id, record, covered) => {
+                // To whichever view shows the chat now, not only this one (it may have been closed meanwhile).
+                plugin.compactionChanged(id, record);
+                notice(
+                    tn(covered, 'Compacted {count} earlier exchange', 'Compacted {count} earlier exchanges'),
+                    t('The model now reads a summary of them instead. Click the marker in the chat to read or discard it.'),
+                );
+            },
+            log: (message) => console.debug(`AlphainO: ${message}`),
+        }),
+        [plugin],
+    );
+
+    /** Discard a chat's summary (AlphainZ's "Discard summary"): from the next message the model gets the last 10 exchanges. */
+    const discardSummary = useCallback(
+        async (id: string) => {
+            if (!(await plugin.conversations.setCompaction(id, null).catch(() => false))) return;
+            plugin.compactionChanged(id, null);
+            setSummaryCardFor((open) => (open === id ? null : open));
+        },
+        [plugin],
+    );
+
+    // A summary stored or discarded for the chat on screen (by this view's pass, or by one that was closed while it ran).
+    useEffect(
+        () =>
+            plugin.onCompactionChanged((id, record) => {
+                if (conversationRef.current.id !== id) return;
+                const updated = { ...conversationRef.current, compaction: record };
+                conversationRef.current = updated;
+                setConversation(updated);
+            }),
+        [plugin],
+    );
+
+    const send = useCallback(async (asked?: string, replay?: { base: Conversation; context: QuestionContext; dropSummary?: boolean }) => {
         const question = (asked ?? input).trim();
-        const hasImages = asked === undefined && !replay && attachedImages.length > 0;
+        const hasImages = asked === undefined && !replay && (attachedImages.length > 0 || attachedFiles.length > 0);
         // A passage alone is a question too: what does it mean. A suggestion chip asks without the composer's context;
         // an edited question keeps the context it was first sent with.
         let passage = replay ? replay.context.quote ?? null : asked === undefined ? offeredQuote : null;
@@ -829,7 +955,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                 if (anchor) passage = { ...passage, anchor };
             }
         }
-        if ((!question && !passage && !hasImages && !(replay && (replay.context.images?.length ?? 0) > 0)) || controllerRef.current) return;
+        if ((!question && !passage && !hasImages && !(replay && ((replay.context.images?.length ?? 0) > 0 || (replay.context.files?.length ?? 0) > 0))) || controllerRef.current) return;
         const built = plugin.buildProvider();
         if (!built.ok) {
             setProblem(built.message);
@@ -854,7 +980,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
             context: replay
                 ? { ...replay.context, quote: passage }
                 : asked === undefined
-                    ? { note: openNote, notes: attachedNotes, quote: passage, images: attachedImages }
+                    ? { note: openNote, notes: attachedNotes, quote: passage, images: attachedImages, files: attachedFiles }
                     : { note: openNote },
         });
         const controller = new AbortController();
@@ -863,6 +989,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
             setInput('');
             setAttachedNotes([]);
             setAttachedImages([]);
+            setAttachedFiles([]);
             if (passage) removeSelection();
             // The first question moves the box from the middle of the empty view to the bottom; the cursor goes with it.
             const box = textareaRef.current;
@@ -884,6 +1011,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                 ...before,
                 name: shown.name,
                 archivedAt: shown.archivedAt ?? null,
+                compaction: shown.compaction ?? null,
                 runs: [...before.runs, inFlight],
                 updatedAt: new Date().toISOString(),
             };
@@ -900,7 +1028,26 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
             const current = pending as TurnState | null;
             if (current) saveInFlight(current.run);
         }, AUTOSAVE_MS);
-        const setup = await plugin.prepareRun(controller.signal, { vision: built.supportsVision });
+        // The chat's summary rides ahead of the replayed history while automatic compaction is on (AlphainZ's
+        // executeLocalRun); it changes only what is sent. It is the one the chat's file holds now: a summary discarded
+        // or replaced on another computer is not sent, and the marker here follows the file. A retry that took the
+        // summarized exchanges away sends none.
+        let summary: ThreadCompaction | null = null;
+        if (compactionInUse((key) => plugin.prefs.get(key)) && !replay?.dropSummary) {
+            const stored = before.runs.length > 0 ? await plugin.conversations.current(before.id).catch(() => null) : null;
+            summary = (stored ? stored.compaction : before.compaction) ?? null;
+            if (stored && (stored.compaction?.createdAt ?? null) !== (before.compaction?.createdAt ?? null)) {
+                plugin.compactionChanged(before.id, stored.compaction ?? null);
+            }
+        }
+        // The files attached anywhere in this chat can be read again (read_attached_file); changes that wait for the
+        // user show their cards in this answer.
+        const chatFiles = [...before.runs, run].flatMap((one) => filesOf(one.user_prompt));
+        const setup = await plugin.prepareRun(controller.signal, {
+            vision: built.supportsVision,
+            files: chatFiles,
+            place: { threadId: before.id, runId: run.id },
+        });
         const final = await runTurn({
             run,
             priorRuns: before.runs,
@@ -911,7 +1058,11 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
             tools: setup.tools,
             dispatch: setup.dispatch,
             customInstructions: plugin.prefs.string('customInstructions'),
+            historySummary: summary ? { text: summary.summary, throughRunId: summary.throughRunId, runCount: summary.runCount } : undefined,
+            // Old exchanges are sent without their long tool detail while that setting is on (AlphainZ's keeps 2).
+            keepToolDetailRuns: plugin.prefs.get('contextPruneOldToolDetail') === true ? 2 : Number.POSITIVE_INFINITY,
             loadImage: (path) => plugin.loadImage(path),
+            loadFile: (file) => loadPicture(plugin.app, file, plugin.thisDevice(), plugin.excludedFolders()),
             vision: built.supportsVision,
             signal: controller.signal,
             onUpdate: (state) => {
@@ -953,6 +1104,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
             ...before,
             name: latest.name,
             archivedAt: latest.archivedAt ?? null,
+            compaction: latest.compaction ?? null,
             runs: [...before.runs, final.run],
             updatedAt: new Date().toISOString(),
         };
@@ -964,6 +1116,9 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
             setPendingScroll({ kind: 'finished', runId: final.run.id });
         }
         await save(next);
+        // Saved: the chat may have earned a rolling summary (AlphainZ's persistRunLocally). Fire-and-forget: a failure
+        // leaves the plain replay.
+        void maybeCompactConversation(compactionHost, next.id);
 
         // An answer about a passage of a note can be kept as a comment on that passage.
         const passageAsked = quoteOf(final.run.user_prompt);
@@ -998,7 +1153,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                 }
             }
         }
-    }, [attachedImages, attachedNotes, focusComposer, input, offeredQuote, openNote, plugin, quote, removeSelection, save]);
+    }, [attachedFiles, attachedImages, attachedNotes, compactionHost, focusComposer, input, offeredQuote, openNote, plugin, quote, removeSelection, save]);
 
     const stop = useCallback(() => controllerRef.current?.abort(), []);
 
@@ -1056,9 +1211,21 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
             }
             const prompt = current.runs[index].user_prompt;
             setEditingRun(null);
+            // A summary that covers this question or a later one describes the answers being removed (the one retried
+            // among them): it is discarded, and a new one is written later from the exchanges that remain. One that
+            // ends before them stays, and so does one whose exchanges are not in this chat (brought from elsewhere).
+            // The summary is the one the chat's file holds (another computer may have written or discarded one).
+            const stored = await plugin.conversations.current(current.id).catch(() => null);
+            const summary = stored ? stored.compaction : current.compaction;
+            const through = summary ? current.runs.findIndex((run) => run.id === summary.throughRunId) : -1;
+            const dropSummary = through >= index;
+            if (dropSummary && (await plugin.conversations.setCompaction(current.id, null).catch(() => false))) plugin.compactionChanged(current.id, null);
+            // Another chat opened, or another answer started, while the file was read.
+            if (controllerRef.current || conversationRef.current.id !== current.id) return;
             void send(text, {
-                base: { ...current, runs: current.runs.slice(0, index) },
-                context: { note: openNoteOf(prompt), notes: attachedNotesOf(prompt), quote: quoteOf(prompt), images: imagesOf(prompt) },
+                base: { ...current, runs: current.runs.slice(0, index), ...(dropSummary ? { compaction: null } : {}) },
+                context: { note: openNoteOf(prompt), notes: attachedNotesOf(prompt), quote: quoteOf(prompt), images: imagesOf(prompt), files: filesOf(prompt) },
+                dropSummary,
             });
         },
         [plugin, send],
@@ -1171,20 +1338,100 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
         [plugin],
     );
 
-    /** Keep pasted or dropped images and show them above the message box. */
-    const attachImages = useCallback(
+    /** Why a file was not attached, said once per file. */
+    const refuse = useCallback((name: string, reason: string) => {
+        if (reason === 'type') new Notice(t('AlphainO cannot read {name}. It reads {kinds}.', { name, kinds: t(READABLE_KINDS) }));
+        else if (reason === 'image-size') new Notice(t('This image is too large to send (at most {size} MB).', { size: MAX_IMAGE_BYTES / 1024 / 1024 }));
+        else if (reason === 'size') new Notice(t('{name} is too large (at most {size} MB).', { name, size: MAX_FILE_BYTES / 1024 / 1024 }));
+        else new Notice(t('{name} could not be found.', { name }));
+    }, []);
+
+    /** Add files to the message box, the same file only once. */
+    const addFile = useCallback((file: AttachedFile) => {
+        setAttachedFiles((current) => (current.some((other) => other.kind === file.kind && other.path === file.path) ? current : [...current, file]));
+    }, []);
+
+    /** A file in the vault, by its vault path: a note is attached as a note, another file as a file. */
+    const attachVaultPath = useCallback(
+        async (path: string, name: string) => {
+            if (isExcludedPath(path, plugin.excludedFolders())) {
+                new Notice(t('{name} is in a folder AlphainO leaves out (Settings → Note search).', { name }));
+                return;
+            }
+            if (/\.md$/i.test(path)) {
+                setAttachedNotes((notes) => (notes.includes(path) ? notes : [...notes, path]));
+                return;
+            }
+            const result = await attachPath(plugin.app, { kind: 'vault', path }, plugin.thisDevice());
+            if ('refused' in result) refuse(name, result.refused);
+            else addFile(result);
+        },
+        [plugin, refuse, addFile],
+    );
+
+    /**
+     * Files dragged or pasted into the message box (since 11-30): a file in the vault by its path, a file outside it by
+     * its address on this computer (read when it is used: attaching it is the yes to reading it), a pasted picture
+     * kept on this computer. A kind AlphainO cannot read is refused with a notice.
+     */
+    const attachFiles = useCallback(
         async (files: File[]) => {
             for (const file of files) {
+                const name = file.name || t('Pasted image');
                 try {
-                    const image = await plugin.saveAttachment(file);
-                    if (image) setAttachedImages((images) => [...images, image]);
+                    const address = pathOfFile(file);
+                    if (address) {
+                        const inVault = vaultPathOf(plugin.app, address);
+                        if (inVault) {
+                            await attachVaultPath(inVault, name);
+                            continue;
+                        }
+                        const result = await attachPath(plugin.app, { kind: 'external', path: address }, plugin.thisDevice());
+                        if ('refused' in result) refuse(name, result.refused);
+                        else addFile(result);
+                        continue;
+                    }
+                    const result = await savePasted(file, plugin.thisDevice());
+                    if ('refused' in result) refuse(name, result.refused);
+                    else addFile(result);
                 } catch (error) {
                     new Notice(String((error as Error)?.message ?? error));
                 }
             }
         },
-        [plugin],
+        [plugin, refuse, addFile, attachVaultPath],
     );
+    const attachFilesRef = useRef(attachFiles);
+    attachFilesRef.current = attachFiles;
+
+    /** Files other than notes dragged from Obsidian's file list (a PDF, a picture): attached by their vault path. */
+    const dropVaultFiles = useCallback((): boolean => {
+        const dragged = (plugin.app as unknown as { dragManager?: { draggable?: { file?: { path?: string; extension?: string }; files?: Array<{ path?: string; extension?: string }> } } }).dragManager?.draggable;
+        const paths = [dragged?.file, ...(dragged?.files ?? [])]
+            .filter((file): file is { path: string; extension?: string } => Boolean(file?.path) && file?.extension !== 'md')
+            .map((file) => file.path)
+            .filter((path) => formatOf(path) !== null);
+        if (paths.length === 0) return false;
+        void (async () => {
+            for (const path of paths) await attachVaultPath(path, path.split('/').pop() ?? path);
+        })();
+        return true;
+    }, [plugin, attachVaultPath]);
+
+    // A file dropped on the message box is caught before Obsidian sees it, so Obsidian does not import a copy into the vault.
+    const [dropZone, setDropZone] = useState<HTMLDivElement | null>(null);
+    useEffect(() => {
+        if (!dropZone) return;
+        const onDrop = (event: DragEvent) => {
+            const files = Array.from(event.dataTransfer?.files ?? []);
+            if (files.length === 0) return;
+            event.preventDefault();
+            event.stopPropagation();
+            void attachFilesRef.current(files);
+        };
+        dropZone.addEventListener('drop', onDrop, true);
+        return () => dropZone.removeEventListener('drop', onDrop, true);
+    }, [dropZone]);
 
     const jumpTo = useCallback((runId: string) => {
         const container = scrollRef.current;
@@ -1313,6 +1560,9 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
     const longTokens = !busy && !longChatDismissed.has(conversation.id) ? longChatInputTokens(conversation.runs[conversation.runs.length - 1]) : null;
     // The offer belongs to the chat it was made in.
     const offer = commentOffer && commentOffer.threadId === conversation.id ? commentOffer : null;
+    // So does the summary card.
+    const summaryCard = summaryCardFor === conversation.id ? conversation.compaction ?? null : null;
+    const compaction = conversation.compaction ?? null;
     const saveOffer = async () => {
         if (!offer?.quote.anchor) return;
         try {
@@ -1326,6 +1576,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
 
     const composer = (
         <div
+            ref={setDropZone}
             className="user-message-display alphaino-composer"
             style={{ minHeight: 'fit-content' }}
             onClick={(event) => {
@@ -1338,13 +1589,15 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                 if (event.dataTransfer.types.includes('Files') || event.dataTransfer.types.includes('text/plain')) event.preventDefault();
             }}
             onDrop={(event) => {
-                const files = Array.from(event.dataTransfer.files).filter((file) => file.type.startsWith('image/'));
+                const files = Array.from(event.dataTransfer.files);
                 if (files.length > 0) {
                     event.preventDefault();
-                    void attachImages(files);
+                    void attachFiles(files);
                     return;
                 }
-                if (dropNotes(event.dataTransfer)) event.preventDefault();
+                const notes = dropNotes(event.dataTransfer);
+                const others = dropVaultFiles();
+                if (notes || others) event.preventDefault();
             }}
         >
             {longTokens !== null ? (
@@ -1352,7 +1605,9 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                 <div className="high-token-usage-warning-bar display-flex flex-row items-start px-3 py-15 gap-2">
                     <SharedIcon icon={AlertIcon} className="font-color-orange scale-10 mt-010" />
                     <span className="font-color-secondary text-sm">
-                        {t('This chat is long — each message sends about {tokens} tokens to the model.', { tokens: formatTokens(longTokens) })}{' '}
+                        {summaryInUse
+                            ? t('This chat is long — each message sends about {tokens} tokens to the model, though older exchanges are summarized automatically.', { tokens: formatTokens(longTokens) })
+                            : t('This chat is long — each message sends about {tokens} tokens to the model.', { tokens: formatTokens(longTokens) })}{' '}
                         {(() => {
                             const [before, after] = t('{link} for a new topic: replies get faster and cheaper.').split('{link}');
                             return (
@@ -1417,6 +1672,15 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                         onRemoveAll={removeAll}
                     />
                 ))}
+                {attachedFiles.map((file) => (
+                    <AttachedFileChip
+                        key={file.id}
+                        plugin={plugin}
+                        file={file}
+                        onRemove={() => setAttachedFiles((files) => files.filter((other) => other.id !== file.id))}
+                        onRemoveAll={removeAll}
+                    />
+                ))}
                 {offeredQuote ? (
                     <SelectionChip quote={offeredQuote} onReveal={(q) => void plugin.revealQuote(q)} onRemove={removeSelection} onRemoveAll={removeAll} />
                 ) : null}
@@ -1449,8 +1713,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                         ariaLabel={t('Message AlphainO')}
                         pasteHandlers={{
                             onPasteFiles: (files) => {
-                                const images = files.filter((file) => file.type.startsWith('image/'));
-                                if (images.length > 0) void attachImages(images);
+                                if (files.length > 0) void attachFiles(files);
                             },
                         }}
                         onContentEditableRef={(el) => {
@@ -1469,7 +1732,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                             variant={busy ? 'surface' : 'solid'}
                             style={{ padding: '2px 5px' }}
                             onClick={() => (busy ? stop() : void send())}
-                            disabled={!busy && ((!input.trim() && !offeredQuote && attachedImages.length === 0) || !hasModel)}
+                            disabled={!busy && ((!input.trim() && !offeredQuote && attachedImages.length === 0 && attachedFiles.length === 0) || !hasModel)}
                         >
                             {busy ? (
                                 t('Stop')
@@ -1634,9 +1897,14 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                             }}
                         >
                             <div ref={columnRef} className="thread-column alphaino-column">
+                                {/* A summary whose last exchange is not in this chat (an edited question replaced it) is still
+                                    sent: the marker goes to the top, so it stays readable and discardable (AlphainZ's ThreadView). */}
+                                {compaction && !conversation.runs.some((run) => run.id === compaction.throughRunId) ? (
+                                    <CompactionMarker compaction={compaction} inUse={summaryInUse} onOpen={() => setSummaryCardFor(conversation.id)} />
+                                ) : null}
                                 {conversation.runs.map((run, index) => (
+                                    <React.Fragment key={run.id}>
                                     <RunBlock
-                                        key={run.id}
                                         plugin={plugin}
                                         run={run}
                                         mode={streamMode}
@@ -1651,6 +1919,11 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                                         laterCount={conversation.runs.length - 1 - index}
                                         onRetry={busy ? undefined : () => resend(run.id, run.user_prompt?.content ?? '')}
                                     />
+                                    {/* Where the summary ends: the exchanges up to here are summarized for the model, not changed. */}
+                                    {compaction?.throughRunId === run.id ? (
+                                        <CompactionMarker compaction={compaction} inUse={summaryInUse} onOpen={() => setSummaryCardFor(conversation.id)} />
+                                    ) : null}
+                                    </React.Fragment>
                                 ))}
                                 {live ? <RunBlock plugin={plugin} run={live.run} warnings={live.warnings} retrying={live.retrying} live lastEventAt={lastEventRef.current} mode={streamMode} /> : null}
                                 <div ref={roomRef} className="thread-reading-room" aria-hidden="true" />
@@ -1694,6 +1967,25 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
             {!empty && setupMessage ? (
                 <div className="alphaino-setup-row">
                     <SetupCard message={setupMessage} onOpenSettings={openSettings} />
+                </div>
+            ) : null}
+            {summaryCard ? (
+                // AlphainZ's popup from the marker: the summary as written, Keep or Discard summary.
+                <div className="alphaino-setup-row">
+                    <div
+                        className="display-flex flex-col p-3 gap-1 rounded-lg bg-quinary alphaino-compaction-card"
+                        role="dialog"
+                        aria-label={tn(summaryCard.runCount, 'Summary of {count} earlier exchange', 'Summary of {count} earlier exchanges')}
+                    >
+                        <div className="font-semibold text-sm">{tn(summaryCard.runCount, 'Summary of {count} earlier exchange', 'Summary of {count} earlier exchanges')}</div>
+                        <CompactionSummaryCard
+                            summary={summaryCard.summary}
+                            runCount={summaryCard.runCount}
+                            inUse={summaryInUse}
+                            onDismiss={() => setSummaryCardFor(null)}
+                            onDiscard={() => discardSummary(conversation.id)}
+                        />
+                    </div>
                 </div>
             ) : null}
             {offer ? (

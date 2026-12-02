@@ -47,6 +47,30 @@ const noTooltips = {
   },
 };
 
+/**
+ * AlphainZ's pop-up menus are drawn in the window's body (src/view/menuLayer.tsx: inside a workspace leaf, which
+ * has `contain: strict`, a fixed menu lands away from where it was opened). Every import of the shared ContextMenu
+ * or SearchMenu, shared components included, gets AlphainO's Layer… module, which draws the shared one there; the
+ * Layer… modules' own imports of the shared ones are left alone.
+ */
+const menusInBody = {
+  name: "menus-in-body",
+  setup(build) {
+    const layered = {
+      ContextMenu: path.join(here, "src", "view", "LayerContextMenu.tsx"),
+      SearchMenu: path.join(here, "src", "view", "LayerSearchMenu.tsx"),
+    };
+    build.onResolve({ filter: /(ContextMenu|SearchMenu)$/ }, (args) => {
+      const name = args.path.endsWith("ContextMenu") ? "ContextMenu" : "SearchMenu";
+      if (args.importer === layered[name]) return undefined;
+      const shared = args.path === `@beaver/agent-ui/primitives/${name}`;
+      const relativeInShared =
+        new RegExp(`(^\\./|/primitives/)${name}$`).test(args.path) && args.importer.includes(`${path.sep}agent-ui${path.sep}src${path.sep}`);
+      return shared || relativeInShared ? { path: layered[name] } : undefined;
+    });
+  },
+};
+
 const oneCopyOfEachDependency = {
   name: "one-copy-of-each-dependency",
   setup(build) {
@@ -139,6 +163,7 @@ function buildStyles() {
     ["beaver.css (AlphainZ's pane rules)", rems(paneRules(readFileSync(alphainzSheet, "utf8")))],
     // AlphainO's own sheet copies some of AlphainZ's lengths (chips, rows); they are in AlphainZ's rem too.
     ["alphaino.css", rems(own("alphaino.css"))],
+    ["comments.css", rems(own("comments.css"))],
   ];
   writeFileSync(
     path.join(outdir, "styles.css"),
@@ -190,7 +215,7 @@ const context = await esbuild.context({
   minify: production,
   treeShaking: true,
   logLevel: "info",
-  plugins: [noTooltips, oneCopyOfEachDependency, install],
+  plugins: [noTooltips, menusInBody, oneCopyOfEachDependency, install],
 });
 
 if (production) {

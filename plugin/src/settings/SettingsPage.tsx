@@ -1,7 +1,7 @@
 /**
  * The model settings as AlphainZ lays them out, in AlphainO's settings tab:
  * the provider cards, the model, note search, the limits per question, custom
- * instructions and the conversation view — the shared components from
+ * instructions, long conversations and the conversation view — the shared components from
  * @beaver/agent-ui/settings, with AlphainO's settings behind them.
  */
 import React, { useEffect, useMemo, useState } from 'react';
@@ -15,6 +15,8 @@ import { t } from '../i18n';
 import { explainPrompt } from '../agent/explain';
 import { ModelChoiceSection } from './ModelChoiceSection';
 import { NoteSearchSection, type NoteSearchPlugin } from './NoteSearchSection';
+import { LongConversationsSection } from './LongConversationsSection';
+import { PermissionsSection, type PermissionsPlugin } from './PermissionsSection';
 import { obsidianSettingsHost } from './obsidianHost';
 
 /**
@@ -24,7 +26,7 @@ import { obsidianSettingsHost } from './obsidianHost';
  */
 const RUN_LIMITS: readonly LimitPref[] = ['maxOutputTokens', 'maxModelRequests'];
 
-export const SettingsPage: React.FC<{ plugin: NoteSearchPlugin }> = ({ plugin }) => {
+export const SettingsPage: React.FC<{ plugin: NoteSearchPlugin & PermissionsPlugin }> = ({ plugin }) => {
     const host = useMemo(() => obsidianSettingsHost(plugin), [plugin]);
     // Every settings change, here or elsewhere (the model menu, a key, the
     // note index's health), re-reads what the page shows.
@@ -47,6 +49,9 @@ export const SettingsPage: React.FC<{ plugin: NoteSearchPlugin }> = ({ plugin })
                 </section>
                 <section className="alphaino-settings-section">
                     <NoteSearchSection plugin={plugin} onAddKey={(vendorId) => setCardRequest({ vendorId, nonce: Date.now() })} />
+                </section>
+                <section className="alphaino-settings-section">
+                    <PermissionsSection plugin={plugin} />
                 </section>
                 <section className="alphaino-settings-section">
                     <RunLimitsSection limits={RUN_LIMITS} />
@@ -78,6 +83,9 @@ export const SettingsPage: React.FC<{ plugin: NoteSearchPlugin }> = ({ plugin })
                             />
                         </div>
                     </CustomInstructionsSection>
+                </section>
+                <section className="alphaino-settings-section">
+                    <LongConversationsSection prefs={plugin.prefs} />
                 </section>
                 <section className="alphaino-settings-section">
                     <ConversationViewSection

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { anchorHash, captureAnchor, digest, normalized, resolveAnchor, validateAnchor } from '../src/comments/anchor';
-import { foldEvents, threadsOf, validEvent, type CommentEvent } from '../src/comments/journal';
+import { foldEvents, recentDeletion, threadsOf, validEvent, wasEdited, type CommentEvent } from '../src/comments/journal';
 import { CommentStore } from '../src/comments/store';
 import type { FileAdapter } from '../src/store/conversations';
 
@@ -233,6 +233,160 @@ describe('the comment store', () => {
         expect(store.threadsOn('Insects/Bees.md')[0].root.anchor?.path).toBe('Insects/Bees.md');
     });
 
+    it('moves threads in the order the renames came: a rename and a quick rename back leave them on the note', async () => {
+        const store = new CommentStore(memoryAdapter(), () => '.alphaino', newId, now);
+        await store.addThread({ actor: 'user', anchor, text: 'Note' });
+        const there = store.noteMoved('user', 'Biology/Bees.md', 'Biology/Draft.md');
+        const back = store.noteMoved('user', 'Biology/Draft.md', 'Biology/Bees.md');
+        await Promise.all([there, back]);
+        expect(store.threadsOn('Biology/Draft.md')).toHaveLength(0);
+        expect(store.threadsOn('Biology/Bees.md')).toHaveLength(1);
+    });
+
+    it('reads events in a month folder that sync kept twice ("2026-11 2"), and receipts in a second purged folder', async () => {
+        const adapter = memoryAdapter();
+        const writer = new CommentStore(adapter, () => 'x', newId, now);
+        const kept = await writer.addThread({ actor: 'user', anchor, text: 'Kept' });
+        const purged = await writer.addThread({ actor: 'user', anchor, text: 'Purged' });
+        const receipt = await writer.purge({ actor: 'user', id: purged.root.id });
+        // iCloud renamed this computer's folders: the other computer had made them first.
+        const folders = adapter as unknown as { files: Map<string, string> };
+        for (const [path, text] of [...folders.files]) {
+            folders.files.delete(path);
+            folders.files.set(path.replace('/comments/2026-11/', '/comments/2026-11 2/').replace('/comments/purged/', '/comments/purged 2/'), text);
+        }
+        await adapter.mkdir('x/comments/2026-11 2');
+        await adapter.mkdir('x/comments/purged 2');
+        const reader = new CommentStore(adapter, () => 'x', newId, now);
+        await reader.load();
+        expect(reader.threads().map((thread) => thread.root.text)).toEqual(['Kept']);
+        expect(reader.hidden(purged.root.id)?.receipt).toBe(receipt);
+        // Undo removes the receipt from the folder it is in.
+        await reader.undoDeletion({ actor: 'user', id: purged.root.id });
+        expect(folders.files.has(`x/comments/purged 2/${receipt}.json`)).toBe(false);
+        await reader.load();
+        expect(reader.threads().map((thread) => thread.root.text).sort()).toEqual(['Kept', 'Purged']);
+        expect(kept.root.id).toBeTruthy();
+    });
+
+    it('a read asked for while one runs reads again after it, so a file that arrived meanwhile is not missed', async () => {
+        const adapter = memoryAdapter(new Map(), new Set(['x', 'x/comments', 'x/comments/2026-11']));
+        let hold: (() => void) | null = null;
+        const list = adapter.list;
+        adapter.list = async (path) => {
+            const listed = await list(path);
+            // The first read lists the month folder, then waits.
+            if (path === 'x/comments/2026-11' && !hold) await new Promise<void>((resolve) => (hold = resolve));
+            return listed;
+        };
+        const store = new CommentStore(adapter, () => 'x', newId, now);
+        const first = store.load();
+        while (!hold) await new Promise((resolve) => setTimeout(resolve, 1));
+        // A file arrives from the other computer, and the folder watcher asks for a read.
+        const id = ids(950);
+        adapter.files.set(`x/comments/2026-11/${ids(951)}.json`, JSON.stringify(event({ id: ids(951), entityId: id, at: '2026-11-26T01:00:00.000Z', patch: { taskId: '', text: 'From Windows', deleted: false, documentId: id, anchor } })));
+        const second = store.load();
+        (hold as unknown as () => void)();
+        await first;
+        await second;
+        expect(store.threads().map((thread) => thread.root.text)).toEqual(['From Windows']);
+    });
+
+    it('a read that listed the receipts before a Delete permanently made here does not bring the thread back', async () => {
+        const adapter = memoryAdapter(new Map(), new Set(['x', 'x/comments', 'x/comments/purged']));
+        const store = new CommentStore(adapter, () => 'x', newId, now);
+        const thread = await store.addThread({ actor: 'user', anchor, text: 'Private aside' });
+        let hold: (() => void) | null = null;
+        const list = adapter.list;
+        adapter.list = async (path) => {
+            const listed = await list(path);
+            // The read lists the (still empty) receipt folder, then waits.
+            if (path === 'x/comments/purged' && !hold) await new Promise<void>((resolve) => (hold = resolve));
+            return listed;
+        };
+        const reading = store.load();
+        while (!hold) await new Promise((resolve) => setTimeout(resolve, 1));
+        const purging = store.purge({ actor: 'user', id: thread.root.id });
+        for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+        (hold as unknown as () => void)();
+        await Promise.all([reading, purging]);
+        expect(store.threads()).toHaveLength(0);
+        await store.load();
+        expect(store.threads()).toHaveLength(0);
+    });
+
+    it('a thread written before its note was renamed elsewhere, and synced after, shows on the renamed note', async () => {
+        const adapter = memoryAdapter();
+        let clock = Date.parse('2026-11-26T05:00:00.000Z');
+        const at = () => new Date(clock);
+        const mac = new CommentStore(adapter, () => 'x', newId, at);
+        const moved = await mac.addThread({ actor: 'user', anchor, text: 'On the Mac' });
+        // The Windows PC, offline, comments on the note; its file has not reached the Mac yet.
+        const windowsFiles = new Map<string, string>();
+        const windows = new CommentStore(memoryAdapter(windowsFiles), () => 'x', newId, at);
+        clock += 60_000;
+        const late = await windows.addThread({ actor: 'user', anchor, text: 'Written on Windows' });
+        // The note is renamed on the Mac.
+        clock += 60_000;
+        await mac.noteMoved('user', 'Biology/Bees.md', 'Insects/Bees.md');
+        // Later a new note takes the old name and gets its own comment.
+        clock += 60_000;
+        const fresh = await mac.addThread({ actor: 'user', anchor, text: 'On the new note' });
+        // A comment pointed at a passage of another note is not a rename.
+        const elsewhere = captureAnchor('Other.md', 'Other words here.', { from: 0, to: 5 });
+        await mac.reanchor({ actor: 'user', threadId: fresh.root.id, anchor: elsewhere });
+        await mac.reanchor({ actor: 'user', threadId: fresh.root.id, anchor });
+        // The Windows file syncs.
+        for (const [path, text] of windowsFiles) adapter.files.set(path, text);
+        await mac.load();
+        expect(mac.threadsOn('Insects/Bees.md').map((thread) => thread.root.id).sort()).toEqual([moved.root.id, late.root.id].sort());
+        expect(mac.threadsOn('Biology/Bees.md').map((thread) => thread.root.id)).toEqual([fresh.root.id]);
+        // Another computer reading the same files agrees.
+        const other = new CommentStore(adapter, () => 'x', newId, at);
+        await other.load();
+        expect(other.threadsOn('Insects/Bees.md')).toHaveLength(2);
+        expect(other.threadsOn('Biology/Bees.md')).toHaveLength(1);
+    });
+
+    it('a thread that followed a rename and is moved by the next one takes no thread of a new note of the old name along', async () => {
+        const adapter = memoryAdapter();
+        let clock = Date.parse('2026-11-26T05:00:00.000Z');
+        const at = () => new Date(clock);
+        const mac = new CommentStore(adapter, () => 'x', newId, at);
+        await mac.addThread({ actor: 'user', anchor, text: 'On the Mac' });
+        const windowsFiles = new Map<string, string>();
+        const windows = new CommentStore(memoryAdapter(windowsFiles), () => 'x', newId, at);
+        clock += 60_000;
+        await windows.addThread({ actor: 'user', anchor, text: 'Written on Windows' });
+        clock += 60_000;
+        await mac.noteMoved('user', 'Biology/Bees.md', 'Insects/Bees.md');
+        for (const [path, text] of windowsFiles) adapter.files.set(path, text);
+        await mac.load();
+        expect(mac.threadsOn('Insects/Bees.md')).toHaveLength(2);
+        // A new note takes the old name and gets a comment; then the renamed note is renamed again.
+        clock += 60_000;
+        const fresh = await mac.addThread({ actor: 'user', anchor, text: 'On the new note' });
+        clock += 60_000;
+        await mac.noteMoved('user', 'Insects/Bees.md', 'Archive/Bees.md');
+        expect(mac.threadsOn('Archive/Bees.md').map((thread) => thread.root.text).sort()).toEqual(['On the Mac', 'Written on Windows']);
+        expect(mac.threadsOn('Biology/Bees.md').map((thread) => thread.root.id)).toEqual([fresh.root.id]);
+        const other = new CommentStore(adapter, () => 'x', newId, at);
+        await other.load();
+        expect(other.threadsOn('Biology/Bees.md').map((thread) => thread.root.id)).toEqual([fresh.root.id]);
+        expect(other.threadsOn('Archive/Bees.md')).toHaveLength(2);
+    });
+
+    it('writes a comment under the id a change card gave it, once', async () => {
+        const store = new CommentStore(memoryAdapter(), () => '.alphaino', newId, now);
+        const id = ids(990);
+        const thread = await store.addThread({ actor: 'alphaino', anchor, text: 'From a card', id });
+        expect(thread.root.id).toBe(id);
+        await expect(store.addThread({ actor: 'alphaino', anchor, text: 'From a card', id })).rejects.toThrow(/made already/);
+        await expect(store.addThread({ actor: 'alphaino', anchor, text: 'x', id: 'card-1' })).rejects.toThrow(/not a comment id/);
+        const reply = await store.reply({ actor: 'alphaino', threadId: id, text: 'And a reply', id: ids(991) });
+        expect(reply.id).toBe(ids(991));
+    });
+
     it('skips a half-written file and picks it up once it is complete', async () => {
         const adapter = memoryAdapter(new Map(), new Set(['x', 'x/comments', 'x/comments/2026-11']));
         const store = new CommentStore(adapter, () => 'x', newId, now);
@@ -243,5 +397,111 @@ describe('the comment store', () => {
         adapter.files.set(path, JSON.stringify(event({ id: ids(900), entityId: ids(901), at: '2026-11-26T01:00:00.000Z', patch: { taskId: '', text: 'hi', deleted: false, documentId: ids(901), anchor } })));
         await store.load();
         expect(store.threads()).toHaveLength(1);
+    });
+});
+
+describe('Orbit’s edits, reactions and deletions', () => {
+    let counter = 300;
+    const newId = () => ids(counter++);
+    let clock = Date.parse('2026-11-30T10:00:00.000Z');
+    const now = () => new Date(clock);
+    const anchor = captureAnchor('Biology/Bees.md', NOTE, rangeOf(NOTE, 'waggle dance'));
+
+    it('an edit by the author writes {text, deleted:false}; an unchanged save writes nothing; the record knows it was edited', async () => {
+        const adapter = memoryAdapter();
+        const store = new CommentStore(adapter, () => '.alphaino', newId, now);
+        const thread = await store.addThread({ actor: 'user', anchor, text: 'First words' });
+        expect(wasEdited(thread.root)).toBe(false);
+        await store.edit({ actor: 'user', id: thread.root.id, text: '  First words  ' });
+        expect(adapter.files.size).toBe(1);
+        const edited = await store.edit({ actor: 'user', id: thread.root.id, text: 'Better words' });
+        expect(edited.text).toBe('Better words');
+        expect(wasEdited(edited)).toBe(true);
+        const last = JSON.parse([...adapter.files.values()].pop() as string);
+        expect(last.patch).toEqual({ text: 'Better words', deleted: false });
+        expect(last.parents).toEqual(thread.root.heads);
+    });
+
+    it('a reaction is one record per comment and actor (Orbit’s <comment>--<actor>), and choosing it again withdraws it', async () => {
+        const adapter = memoryAdapter();
+        const store = new CommentStore(adapter, () => '.alphaino', newId, now);
+        const thread = await store.addThread({ actor: 'alphaino', anchor, text: 'A suggestion' });
+        expect(await store.react({ actor: 'user', commentId: thread.root.id, value: 'like' })).toEqual({ like: 1, dislike: 0, own: 'like' });
+        expect(await store.react({ actor: 'user', commentId: thread.root.id, value: 'dislike' })).toEqual({ like: 0, dislike: 1, own: 'dislike' });
+        expect(await store.react({ actor: 'user', commentId: thread.root.id, value: 'neutral' })).toEqual({ like: 0, dislike: 0, own: 'neutral' });
+        const reactionEvents = [...adapter.files.values()].map((text) => JSON.parse(text)).filter((event) => event.entity === 'reaction');
+        expect(reactionEvents).toHaveLength(3);
+        expect(reactionEvents[0]).toMatchObject({ entityId: `${thread.root.id}--user`, actor: 'user', patch: { commentId: thread.root.id, value: 'like' } });
+        expect(reactionEvents[1].patch).toEqual({ value: 'dislike' });
+        // Another store (the other computer) reads the same counts.
+        const again = new CommentStore(adapter, () => '.alphaino', newId, now);
+        await again.load();
+        expect(again.reactions(thread.root.id, 'user')).toEqual({ like: 0, dislike: 0, own: 'neutral' });
+    });
+
+    it('refuses a reaction written under someone else’s name, and one to a deleted comment', async () => {
+        expect(validEvent({ schema: 1, id: ids(1), entity: 'reaction', entityId: `${ids(2)}--claude`, actor: 'user', at: '2026-11-30T00:00:00.000Z', parents: [], patch: { commentId: ids(2), value: 'like' } })).toBeNull();
+        expect(validEvent({ schema: 1, id: ids(1), entity: 'reaction', entityId: `${ids(2)}--user`, actor: 'user', at: '2026-11-30T00:00:00.000Z', parents: [], patch: { commentId: ids(3), value: 'like' } })).toBeNull();
+        expect(validEvent({ schema: 1, id: ids(1), entity: 'reaction', entityId: `${ids(2)}--user`, actor: 'user', at: '2026-11-30T00:00:00.000Z', parents: [], patch: { value: 'love' } })).toBeNull();
+        const store = new CommentStore(memoryAdapter(), () => '.alphaino', newId, now);
+        const thread = await store.addThread({ actor: 'user', anchor, text: 'x' });
+        await store.setDeleted({ actor: 'user', id: thread.root.id, deleted: true });
+        await expect(store.react({ actor: 'user', commentId: thread.root.id, value: 'like' })).rejects.toThrow(/deleted/);
+    });
+
+    it('a soft delete can be undone in place for 8 seconds; after that it is a placeholder while replies remain', async () => {
+        const store = new CommentStore(memoryAdapter(), () => '.alphaino', newId, now);
+        const thread = await store.addThread({ actor: 'user', anchor, text: 'Root' });
+        const reply = await store.reply({ actor: 'alphaino', threadId: thread.root.id, text: 'Answer' });
+        await store.setDeleted({ actor: 'user', id: thread.root.id, deleted: true });
+        const deleted = store.record(thread.root.id) as NonNullable<ReturnType<typeof store.record>>;
+        expect(recentDeletion(deleted, null, 'user', clock + 7000)).toMatchObject({ mode: 'soft' });
+        expect(recentDeletion(deleted, null, 'user', clock + 8000)).toBeNull();
+        expect(store.pendingUndo([thread.root.id, reply.id], 'user', clock + 1000)).toMatchObject({ id: thread.root.id, mode: 'soft' });
+        // The thread lives on through its reply.
+        expect(store.threadsOn('Biology/Bees.md')).toHaveLength(1);
+        await store.undoDeletion({ actor: 'user', id: thread.root.id });
+        expect(store.record(thread.root.id)?.deleted).toBe(false);
+    });
+
+    it('Delete permanently files a content-free receipt that hides the thread with its reactions, and Undo removes it', async () => {
+        const adapter = memoryAdapter();
+        const store = new CommentStore(adapter, () => '.alphaino', newId, now);
+        const thread = await store.addThread({ actor: 'user', anchor, text: 'Root' });
+        const reply = await store.reply({ actor: 'claude', threadId: thread.root.id, text: 'Reply' });
+        await store.react({ actor: 'user', commentId: reply.id, value: 'like' });
+        const receiptId = await store.purge({ actor: 'user', id: thread.root.id });
+        const receiptPath = `.alphaino/comments/purged/${receiptId}.json`;
+        const receipt = JSON.parse(adapter.files.get(receiptPath) as string);
+        expect(Object.keys(receipt).sort()).toEqual(['actor', 'at', 'entities', 'id', 'schema']);
+        expect(receipt.entities).toEqual(expect.arrayContaining([['comment', thread.root.id], ['comment', reply.id], ['reaction', `${reply.id}--user`]]));
+        expect(JSON.stringify(receipt)).not.toContain('Root');
+        expect(store.threads()).toHaveLength(0);
+        expect(store.hidden(thread.root.id)).toMatchObject({ receipt: receiptId, actor: 'user' });
+        expect(store.anyRecord(reply.id)?.text).toBe('Reply');
+        expect(store.pendingUndo([thread.root.id], 'user', clock + 500)).toMatchObject({ id: thread.root.id, mode: 'receipt' });
+        // Another computer sees it hidden too, and sees it come back once the receipt is gone.
+        const other = new CommentStore(adapter, () => '.alphaino', newId, now);
+        await other.load();
+        expect(other.threads()).toHaveLength(0);
+        await store.undoDeletion({ actor: 'user', id: thread.root.id });
+        expect(adapter.files.has(receiptPath)).toBe(false);
+        expect(store.threads()).toHaveLength(1);
+        expect(store.reactions(reply.id, 'user').like).toBe(1);
+        await other.load();
+        expect(other.threads()).toHaveLength(1);
+    });
+
+    it('deleting a reply permanently takes its own replies along, not its siblings', async () => {
+        const store = new CommentStore(memoryAdapter(), () => '.alphaino', newId, now);
+        const thread = await store.addThread({ actor: 'user', anchor, text: 'Root' });
+        const a = await store.reply({ actor: 'user', threadId: thread.root.id, text: 'A' });
+        const a1 = await store.reply({ actor: 'claude', threadId: thread.root.id, parentId: a.id, text: 'A1' });
+        const b = await store.reply({ actor: 'alphaino', threadId: thread.root.id, text: 'B' });
+        await store.purge({ actor: 'user', id: a.id });
+        const left = store.threadRecords(thread.root.id).map((record) => record.text);
+        expect(left).toEqual(['Root', 'B']);
+        expect(store.hidden(a1.id)).not.toBeNull();
+        expect(store.hidden(b.id)).toBeNull();
     });
 });
