@@ -167,6 +167,21 @@ describe('the comment journal', () => {
         expect(thread.replies.map((reply) => [reply.owner, reply.text])).toEqual([['alphaino', 'Von Frisch, 1967.']]);
     });
 
+    it('leaves out field values of the wrong type, as another program might write them, and takes the rest of the event', () => {
+        const root = ids(1);
+        const events = [
+            event({ id: ids(10), entityId: root, at: '2026-11-26T01:00:00.000Z', patch: { taskId: '', text: 'Hello', deleted: false, documentId: root, anchor } }),
+            event({ id: ids(11), entityId: root, at: '2026-11-26T01:01:00.000Z', parents: [ids(10)], patch: { text: 7, resolved: 'yes', anchor: 'Biology/Bees.md', deleted: 0 } as never }),
+            event({ id: ids(12), entityId: root, at: '2026-11-26T01:02:00.000Z', parents: [ids(11)], patch: { anchor: { ...anchor, from: -1 }, resolved: true } as never }),
+        ];
+        const record = foldEvents(events).get(root);
+        expect(record).toMatchObject({ text: 'Hello', deleted: false, resolved: true });
+        expect(record?.anchor).toEqual(anchor);
+        // A thread whose place was never one the code can read is not placed anywhere.
+        const placeless = foldEvents([event({ id: ids(20), entityId: ids(2), at: '2026-11-26T01:00:00.000Z', patch: { text: 'Where?', documentId: ids(2), anchor: { path: 'Biology/Bees.md' } } as never })]);
+        expect(placeless.get(ids(2))?.anchor).toBeNull();
+    });
+
     it('lets the later of two edits written at once win, and keeps both as heads', () => {
         const root = ids(1);
         const events = [
@@ -290,6 +305,82 @@ describe('the comment store', () => {
         await first;
         await second;
         expect(store.threads().map((thread) => thread.root.text)).toEqual(['From Windows']);
+    });
+
+    it('a month folder that cannot be listed this time (a sync tool’s file went meanwhile) leaves the other folders’ threads shown', async () => {
+        const adapter = memoryAdapter(new Map(), new Set(['x', 'x/comments', 'x/comments/2026-10', 'x/comments/2026-11']));
+        const october = ids(960);
+        const november = ids(962);
+        adapter.files.set(`x/comments/2026-10/${ids(961)}.json`, JSON.stringify(event({ id: ids(961), entityId: october, at: '2026-10-26T01:00:00.000Z', patch: { taskId: '', text: 'October', deleted: false, documentId: october, anchor } })));
+        adapter.files.set(`x/comments/2026-11/${ids(963)}.json`, JSON.stringify(event({ id: ids(963), entityId: november, at: '2026-11-26T01:00:00.000Z', patch: { taskId: '', text: 'November', deleted: false, documentId: november, anchor } })));
+        const list = adapter.list;
+        let failures = 1;
+        adapter.list = async (path) => {
+            if (path === 'x/comments/2026-11' && failures > 0) {
+                failures -= 1;
+                throw new Error("ENOENT: no such file or directory, stat 'x/comments/2026-11/.sync.tmp'");
+            }
+            return list(path);
+        };
+        const store = new CommentStore(adapter, () => 'x', newId, now);
+        await store.load();
+        expect(store.threads().map((thread) => thread.root.text)).toEqual(['October']);
+        // The file's going is a change the watcher reports: the next read lists the folder again.
+        await store.load();
+        expect(store.threads().map((thread) => thread.root.text).sort()).toEqual(['November', 'October']);
+    });
+
+    it('a receipts folder that cannot be listed keeps the receipts known, and the read still takes new threads', async () => {
+        const adapter = memoryAdapter(new Map(), new Set(['x', 'x/comments']));
+        const writer = new CommentStore(adapter, () => 'x', newId, now);
+        const gone = await writer.addThread({ actor: 'user', anchor, text: 'Private aside' });
+        await writer.purge({ actor: 'user', id: gone.root.id });
+        const reader = new CommentStore(adapter, () => 'x', newId, now);
+        await reader.load();
+        expect(reader.threads()).toHaveLength(0);
+        await writer.addThread({ actor: 'user', anchor, text: 'From Windows' });
+        const list = adapter.list;
+        adapter.list = async (path) => {
+            if (path.endsWith('/purged')) throw new Error('EBUSY');
+            return list(path);
+        };
+        await reader.load();
+        expect(reader.threads().map((thread) => thread.root.text)).toEqual(['From Windows']);
+        expect(reader.hidden(gone.root.id)).not.toBeNull();
+        // The top folder itself not listable: nothing changes, and the read does not fail.
+        adapter.list = async (path) => {
+            if (path === 'x/comments') throw new Error('EBUSY');
+            return list(path);
+        };
+        await expect(reader.load()).resolves.toBeUndefined();
+        expect(reader.threads().map((thread) => thread.root.text)).toEqual(['From Windows']);
+    });
+
+    it('after the data folder changes, a read of the old one that ends later keeps nothing it read', async () => {
+        const adapter = memoryAdapter(new Map(), new Set(['old', 'old/comments', 'old/comments/2026-11', 'new', 'new/comments', 'new/comments/2026-11']));
+        const before = ids(970);
+        const after = ids(972);
+        adapter.files.set(`old/comments/2026-11/${ids(971)}.json`, JSON.stringify(event({ id: ids(971), entityId: before, at: '2026-11-26T01:00:00.000Z', patch: { taskId: '', text: 'Old folder', deleted: false, documentId: before, anchor } })));
+        adapter.files.set(`new/comments/2026-11/${ids(973)}.json`, JSON.stringify(event({ id: ids(973), entityId: after, at: '2026-11-26T01:00:00.000Z', patch: { taskId: '', text: 'New folder', deleted: false, documentId: after, anchor } })));
+        let folder = 'old';
+        let hold: (() => void) | null = null;
+        const list = adapter.list;
+        adapter.list = async (path) => {
+            const listed = await list(path);
+            if (path === 'old/comments/2026-11' && !hold) await new Promise<void>((resolve) => (hold = resolve));
+            return listed;
+        };
+        const store = new CommentStore(adapter, () => folder, newId, now);
+        const first = store.load();
+        while (!hold) await new Promise((resolve) => setTimeout(resolve, 1));
+        // What main.ts does when the data folder setting changes.
+        folder = 'new';
+        store.reset();
+        const second = store.load();
+        (hold as unknown as () => void)();
+        await first;
+        await second;
+        expect(store.threads().map((thread) => thread.root.text)).toEqual(['New folder']);
     });
 
     it('a read that listed the receipts before a Delete permanently made here does not bring the thread back', async () => {

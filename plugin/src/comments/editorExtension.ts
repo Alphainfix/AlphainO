@@ -28,7 +28,10 @@
 import { StateEffect, StateField, type ChangeSet, type Extension, type Text, type Transaction } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType, type DecorationSet, type PluginValue, type ViewUpdate } from '@codemirror/view';
 import { MarkdownView, type TFile } from 'obsidian';
+import { bodyAskLogin, mentionSpans } from '../agents/asks';
 import { commonPrefix, commonSuffix, type CommentAnchor } from './anchor';
+import type { CommentRecord } from './journal';
+import { agentChips, onAgentStatus, type AgentChip } from './ui/agentStatus';
 import { personHue, personLabel } from './ui/dom';
 import { editorRail, pickThread, type EditorRailSource, type MarginHost, type MarginRail } from './ui/margin';
 import { stackedRanges, threadOwners, underlineStyle, type OwnedRange } from './ui/ranges';
@@ -60,6 +63,68 @@ export interface EditorHost extends MarginHost {
     pillWanted(path?: string): boolean;
     /** Comment on `from`–`to` of `raw` (the editor's text when the pill was shown), unless the note changed since. */
     captureOffsets(view: MarkdownView, raw: string, from: number, to: number, geometry: PanelAnchor | null, expected: { file: TFile; path: string }): Promise<void>;
+    /** The user's editing took out the @ of an ask typed in the note (bodyAsks.ts), or brought it back. */
+    askMarkerGone(threadId: string): Promise<void>;
+    askMarkerBack(threadId: string): Promise<void>;
+}
+
+/** An ask typed in the note (bodyAsks.ts), as an editor holds it: its agent and where its thread stands. */
+interface HeldAsk {
+    login: string;
+    root: CommentRecord;
+    resolved: boolean;
+    /** Deleted (its deletion can still be undone in place). */
+    deleted: boolean;
+    /** Someone answered in the thread (an answer, a question, a report): taking the @ out no longer withdraws it. */
+    answered: boolean;
+}
+
+/** Whether an @name of `login` starts at `pos` in `doc` (a real one: nothing that makes it part of a word before it). */
+/**
+ * Whether an @name of `login` is still where an ask typed in the note holds its passage: on the passage's first line,
+ * touching the passage. An @ put back by Undo lands just before the passage as the editor follows it (text inserted
+ * at a passage's start stays out of it), so touching counts, not only starting it.
+ */
+function mentionHeld(doc: Text, range: { from: number; to: number }, login: string): boolean {
+    if (range.from < 0 || range.from >= doc.length || range.to <= range.from) return false;
+    const line = doc.lineAt(range.from);
+    return mentionSpans(line.text).some((span) => span.login === login && line.from + span.at <= range.to && line.from + span.end >= range.from);
+}
+
+/** The chips after an ask typed in the note: where it stands with its agent (the comment rows' chips). */
+class AskChip extends WidgetType {
+    constructor(
+        readonly topicId: string,
+        readonly chips: AgentChip[],
+    ) {
+        super();
+    }
+    eq(other: AskChip): boolean {
+        return (
+            other.topicId === this.topicId &&
+            other.chips.length === this.chips.length &&
+            other.chips.every((chip, index) => chip.label === this.chips[index].label && chip.tone === this.chips[index].tone && chip.tooltip === this.chips[index].tooltip)
+        );
+    }
+    toDOM(view: EditorView): HTMLElement {
+        const doc = view.dom.ownerDocument;
+        const el = doc.createElement('span');
+        el.className = 'alphaino-body-ask';
+        el.dataset.alphainoTopics = this.topicId;
+        for (const chip of this.chips) {
+            const part = doc.createElement('span');
+            part.className = 'alphaino-ui-chip alphaino-body-ask-chip';
+            part.dataset.tone = chip.tone;
+            part.textContent = chip.label;
+            part.setAttribute('aria-label', chip.tooltip);
+            part.title = chip.tooltip;
+            el.appendChild(part);
+        }
+        return el;
+    }
+    ignoreEvent(): boolean {
+        return false;
+    }
 }
 
 /** A passage as the editor shows it, with what it needs to follow edits. */
@@ -331,6 +396,8 @@ export function createCommentsExtension(host: EditorHost): CommentEditors {
     const refresh = StateEffect.define<null>();
     const hover = StateEffect.define<string>();
     const flash = StateEffect.define<string>();
+    /** An agent's state changed: the chips after the asks typed in the note are drawn again. */
+    const statusChanged = StateEffect.define<null>();
     const instances = new Set<CommentsEditor>();
 
     class CommentsEditor implements PluginValue, EditorRailSource {
@@ -339,6 +406,9 @@ export function createCommentsExtension(host: EditorHost): CommentEditors {
         readonly embedded: boolean;
         anchors = new Map<string, HeldRange>();
         owners = new Map<string, string[]>();
+        /** The asks typed in this note (bodyAsks.ts), by thread. */
+        asks = new Map<string, HeldAsk>();
+        private stopStatus: (() => void) | null = null;
         hovered = '';
         flashed = '';
         draftPos: number | null = null;
@@ -356,7 +426,52 @@ export function createCommentsExtension(host: EditorHost): CommentEditors {
             this.embedded = isLiveEditorView(view);
             if (this.embedded) return;
             instances.add(this);
+            this.stopStatus = onAgentStatus(() => {
+                if (!this.asks.size || this.statusTimer !== null) return;
+                // Never from inside another update (a chip's state can be read while the editor draws).
+                this.statusTimer = setTimeout(() => {
+                    this.statusTimer = null;
+                    if (this.alive) this.send(statusChanged.of(null));
+                }, 0);
+            });
             this.refresh();
+        }
+
+        private statusTimer: ReturnType<typeof setTimeout> | null = null;
+
+        /** The asks typed in the note among `topics`. */
+        private heldAsks(topics: Array<{ id: string; root: CommentRecord; comments: CommentRecord[]; resolved: boolean }>): Map<string, HeldAsk> {
+            const asks = new Map<string, HeldAsk>();
+            for (const topic of topics) {
+                const login = bodyAskLogin(topic.root);
+                if (!login) continue;
+                const answered = topic.comments.some((record) => record.id !== topic.root.id && !record.deleted);
+                asks.set(topic.id, { login, root: topic.root, resolved: topic.resolved, deleted: topic.root.deleted, answered });
+            }
+            return asks;
+        }
+
+        /**
+         * After the user's own edit: an ask whose @ this edit took off its passage is withdrawn (its thread deleted)
+         * while nobody has answered; one whose @ this edit put back, while its deletion can still be undone, is
+         * restored. Only a change this edit made counts: an @ an agent's edit or a sync took away stays the agent's
+         * business, and a thread deleted in the comments stays deleted while the user types elsewhere.
+         */
+        private checkAsks(doc: Text, before: Text, previous: Map<string, HeldRange>): void {
+            for (const [id, ask] of this.asks) {
+                const range = this.anchors.get(id);
+                const old = previous.get(id);
+                if (!range || range.loose || !old || old.loose) continue;
+                const present = mentionHeld(doc, range, ask.login);
+                if (mentionHeld(before, old, ask.login) === present) continue;
+                if (!present && !ask.deleted && !ask.resolved && !ask.answered) {
+                    ask.deleted = true;
+                    void host.askMarkerGone(id).catch(() => undefined);
+                } else if (present && ask.deleted) {
+                    ask.deleted = false;
+                    void host.askMarkerBack(id).catch(() => undefined);
+                }
+            }
         }
 
         send(effect: StateEffect<unknown>): void {
@@ -428,14 +543,17 @@ export function createCommentsExtension(host: EditorHost): CommentEditors {
             }
             this.anchors = next;
             this.owners = owners;
+            this.asks = this.heldAsks(topics.filter((topic) => !topic.whole));
         }
 
         /** Without a text to prove in, only drop threads that are gone and take the authors again. */
         private reown(): void {
             if (!this.anchors.size || !this.ctx) return;
-            const threads = threadOwners(host.topics(this.ctx.path, null));
+            const topics = host.topics(this.ctx.path, null);
+            const threads = threadOwners(topics);
             for (const id of [...this.anchors.keys()]) if (!threads.has(id)) this.anchors.delete(id);
             this.owners = new Map([...this.anchors.keys()].map((id) => [id, threads.get(id)?.owners ?? []]));
+            this.asks = this.heldAsks(topics.filter((topic) => this.anchors.has(topic.id)));
         }
 
         /** Follow an edit; returns the passages as they were. */
@@ -457,6 +575,7 @@ export function createCommentsExtension(host: EditorHost): CommentEditors {
             if (!context) {
                 this.anchors = new Map();
                 this.owners = new Map();
+                this.asks = new Map();
             } else {
                 const valid = this.validated(context);
                 if (valid) this.prove(context, valid);
@@ -516,7 +635,16 @@ export function createCommentsExtension(host: EditorHost): CommentEditors {
             if (flashed && flashed.to > flashed.from && flashed.to <= length) {
                 marks.push(Decoration.mark({ class: 'alphaino-comment-underline is-flash', attributes: { 'data-alphaino-topics': this.flashed } }).range(flashed.from, flashed.to));
             }
-            this.decorations = Decoration.set([...marks, ...points], true);
+            // At the end of the line of an ask typed in the note: where it stands with its agent (words typed on after
+            // it was asked go before the chip, not after it).
+            const chips = [];
+            for (const [topicId, ask] of this.asks) {
+                const range = this.anchors.get(topicId);
+                if (ask.deleted || ask.resolved || !range || range.loose || range.to <= range.from || range.to > length) continue;
+                const shown = agentChips(ask.root);
+                if (shown.length) chips.push(Decoration.widget({ widget: new AskChip(topicId, shown), side: 1 }).range(doc.lineAt(range.from).to));
+            }
+            this.decorations = Decoration.set([...marks, ...points, ...chips], true);
         }
 
         flash(topicId: string): void {
@@ -669,11 +797,16 @@ export function createCommentsExtension(host: EditorHost): CommentEditors {
                     } else if (effect.is(flash) && this.flashed !== effect.value) {
                         this.flashed = effect.value;
                         hovered = true;
+                    } else if (effect.is(statusChanged)) {
+                        hovered = true;
                     }
                 }
             }
             const draftBefore = this.draftPos;
-            const previous = update.docChanged ? this.map(update.changes, update.startState.doc, update.state.doc, localEdit(update.transactions)) : null;
+            const local = update.docChanged && localEdit(update.transactions);
+            const previous = update.docChanged ? this.map(update.changes, update.startState.doc, update.state.doc, local) : null;
+            // Asks typed in the note follow only the user's own edits: not when a sync or an agent's edit came in the same update.
+            if (previous && this.asks.size && update.transactions.every((tr) => !tr.docChanged || localEdit([tr]))) this.checkAsks(update.state.doc, update.startState.doc, previous);
             if (refreshed) this.refresh();
             else if (update.docChanged) this.edited(update.changes, previous);
             else {
@@ -688,6 +821,10 @@ export function createCommentsExtension(host: EditorHost): CommentEditors {
             this.alive = false;
             this.hovered = '';
             if (this.flashTimer !== null) clearTimeout(this.flashTimer);
+            if (this.statusTimer !== null) clearTimeout(this.statusTimer);
+            this.statusTimer = null;
+            this.stopStatus?.();
+            this.stopStatus = null;
             instances.delete(this);
             this.rail?.destroy();
             this.rail = null;
@@ -695,7 +832,7 @@ export function createCommentsExtension(host: EditorHost): CommentEditors {
         }
     }
 
-    const markAt = (event: Event) => (event.target as Element | null)?.closest?.('.alphaino-comment-underline, .alphaino-comment-point') ?? null;
+    const markAt = (event: Event) => (event.target as Element | null)?.closest?.('.alphaino-comment-underline, .alphaino-comment-point, .alphaino-body-ask') ?? null;
     const plugin = ViewPlugin.fromClass(CommentsEditor, {
         decorations: (value) => value.decorations,
         eventHandlers: {

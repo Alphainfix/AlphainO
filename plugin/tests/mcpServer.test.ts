@@ -54,6 +54,32 @@ function post(port: number, body: unknown, headers: Record<string, string> = {},
 }
 
 describe('the MCP server for Claude', () => {
+    it('tells an agent that connects under its name from Claude, and answers 404 for a name not set up', async () => {
+        const port = await freePort();
+        const asked: string[] = [];
+        const helperTools: McpTools = { ...tools, schemas: [...tools.schemas, { name: 'list_requests', description: 'Requests.', parameters: { type: 'object', properties: {}, required: [] } }] };
+        server = new AlphainOMcpServer({
+            port,
+            version: '0.0.1',
+            tools: (client) => {
+                asked.push(client);
+                return client === '' ? tools : client === 'helper' ? helperTools : null;
+            },
+            instructions: (client) => (client ? `You are @${client}.` : 'Use the vault tools.'),
+        });
+        await server.start();
+        const list = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+        const names = (reply: { body: string }) => JSON.parse(reply.body).result.tools.map((tool: { name: string }) => tool.name);
+        expect(names(await post(port, list))).not.toContain('list_requests');
+        expect(names(await post(port, list, {}, 'POST', `${MCP_PATH}?agent=helper`))).toContain('list_requests');
+        const hello = JSON.parse((await post(port, { jsonrpc: '2.0', id: 2, method: 'initialize', params: {} }, {}, 'POST', `${MCP_PATH}?agent=helper`)).body);
+        expect(hello.result.instructions).toBe('You are @helper.');
+        const stranger = await post(port, list, {}, 'POST', `${MCP_PATH}?agent=nobody`);
+        expect(stranger.status).toBe(404);
+        expect(stranger.body).toContain('nobody');
+        expect(asked).toContain('nobody');
+    });
+
     it('answers the older handshake with the version asked for, and names itself', async () => {
         const port = await started();
         const reply = await post(port, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {} } });

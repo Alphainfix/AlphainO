@@ -3,15 +3,12 @@
  * state the server is in, and what to paste into Claude Code or Claude
  * Desktop to connect. AlphainO never writes into Claude's own configuration.
  */
-import { Notice, Setting } from 'obsidian';
+import { Setting } from 'obsidian';
 import type AlphainOPlugin from '../main';
+import { copyText } from '../clipboard';
 import { t } from '../i18n';
 import { validPort } from '../settings';
 import { DEFAULT_MCP_PORT, MCP_SERVER_NAME } from './server';
-
-function copy(text: string): void {
-    void navigator.clipboard.writeText(text).then(() => new Notice(t('Copied')));
-}
 
 /** The command that registers the server in Claude Code. */
 export function claudeCodeCommand(plugin: AlphainOPlugin): string {
@@ -73,14 +70,14 @@ export function renderMcpSettings(containerEl: HTMLElement, plugin: AlphainOPlug
     new Setting(containerEl)
         .setName(t('Claude Code'))
         .setDesc(command)
-        .addButton((button) => button.setButtonText(t('Copy command')).onClick(() => copy(command)));
+        .addButton((button) => button.setButtonText(t('Copy command')).onClick(() => copyText(command, button.buttonEl.ownerDocument)));
 
     const desktop = claudeDesktopConfig(plugin);
     if (desktop) {
         new Setting(containerEl)
             .setName(t('Claude Desktop'))
             .setDesc(t('Add this to Claude Desktop’s configuration (Settings → Developer → Edit Config). It runs a small bridge AlphainO keeps in its plugin folder.'))
-            .addButton((button) => button.setButtonText(t('Copy config')).onClick(() => copy(desktop)));
+            .addButton((button) => button.setButtonText(t('Copy config')).onClick(() => copyText(desktop, button.buttonEl.ownerDocument)));
     }
     return unsubscribe;
 }

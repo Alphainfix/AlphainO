@@ -24,6 +24,7 @@ import {
     type ConversationTurn,
 } from '@beaver/agent-ui/conversation';
 import type AlphainOPlugin from '../main';
+import { copyText } from '../clipboard';
 import type { Conversation } from '../store/conversations';
 import { answerText, newRun, runTurn, type RunWarning, type TurnState } from '../agent/runTurn';
 import { compactionInUse, firstRequestInputTokens, maybeCompactConversation, type CompactionHost } from '../agent/compaction';
@@ -1452,7 +1453,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
         return [
             {
                 label: t('Copy entire chat'),
-                onClick: () => void navigator.clipboard.writeText(chatMarkdown(current, { link })).then(() => new Notice(t('Copied'))),
+                onClick: () => copyText(chatMarkdown(current, { link })),
                 disabled: !hasRuns,
             },
             { label: t('Save chat as note…'), onClick: () => void plugin.saveChatAsNote(current), disabled: !hasRuns },
@@ -1463,7 +1464,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
             },
             {
                 label: t('Copy link to chat'),
-                onClick: () => void navigator.clipboard.writeText(plugin.chatLink(current.id)).then(() => new Notice(t('Copied'))),
+                onClick: () => copyText(plugin.chatLink(current.id)),
                 disabled: !hasRuns,
             },
             { label: 'chat-actions-divider', onClick: () => {}, isDivider: true },
@@ -1883,7 +1884,8 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                             aria-label={t('Chat history')}
                             onContextMenu={(event) => {
                                 // Right-click on selected text: Copy (AlphainZ's selection menu; Obsidian views get no native one).
-                                const text = event.currentTarget.ownerDocument.defaultView?.getSelection()?.toString() ?? '';
+                                const doc = event.currentTarget.ownerDocument;
+                                const text = doc.defaultView?.getSelection()?.toString() ?? '';
                                 if (!text.trim()) return;
                                 event.preventDefault();
                                 const menu = new Menu();
@@ -1891,7 +1893,7 @@ export function ChatApp({ plugin }: { plugin: AlphainOPlugin }) {
                                     item
                                         .setTitle(t('Copy'))
                                         .setIcon('copy')
-                                        .onClick(() => void navigator.clipboard.writeText(text).then(() => new Notice(t('Copied')))),
+                                        .onClick(() => copyText(text, doc)),
                                 );
                                 menu.showAtMouseEvent(event.nativeEvent);
                             }}

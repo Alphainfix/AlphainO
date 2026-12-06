@@ -955,3 +955,8 @@
     color: var(--text-faint);
     font-style: italic;
 }
+
+/* Settings → Agents: each agent's first row (its name, the switch, remove) starts a group, as a heading would. */
+.alphaino-agent-head { margin-top: var(--size-4-4); }
+.alphaino-agent-head .setting-item-name { font-weight: var(--font-semibold); }
+

@@ -202,6 +202,38 @@ describe('comment cards', () => {
     });
 });
 
+describe('the comment tools read what other programs wrote', () => {
+    const passage = 'First claim about bees.';
+    const anchor = captureAnchor('Proposal.md', PROPOSAL, { from: 0, to: passage.length });
+    const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    /** A thread's first comment as an agent or another program writes it into the synced folder. */
+    function written(adapter: FileAdapter & { files: Map<string, string> }, n: number, actor: string, text: string, place: unknown) {
+        const event = { schema: 1, id: uuid(n + 1), entity: 'comment', entityId: uuid(n), actor, at: '2026-11-26T01:00:00.000Z', parents: [], patch: { taskId: '', text, deleted: false, documentId: uuid(n), anchor: place } };
+        adapter.files.set(`data/comments/2026-11/${event.id}.json`, JSON.stringify(event));
+        return uuid(n);
+    }
+
+    it('find threads by the name an agent answers under, and call a place the anchor code does not take lost', async () => {
+        const { app } = vault();
+        const adapter = memoryAdapter(new Map(), new Set(['data', 'data/comments', 'data/comments/2026-11']));
+        const store = new CommentStore(adapter, () => 'data');
+        const tools = createCommentToolDispatcher({ app, store, actor: 'alphaino' });
+        await store.addThread({ actor: 'user', anchor, text: 'Mine' });
+        const agents = written(adapter, 900, 'helper', 'Checked the source.', anchor);
+        // A hash the anchor code refuses: before, it made find_comments fail for the whole vault.
+        const odd = written(adapter, 910, 'helper', 'Odd place.', { ...anchor, documentHash: 'not-a-hash' });
+        await store.load();
+        const byAgent: any = await tools('find_comments', { author: 'helper' }, { toolCallId: 'x' });
+        expect(byAgent.total_count).toBe(2);
+        const found = Object.fromEntries(byAgent.threads.map((thread: any) => [thread.thread_id, thread]));
+        expect(found[agents]).toMatchObject({ status: 'attached', comments: [{ author: 'helper', text: 'Checked the source.' }] });
+        expect(found[odd]).toMatchObject({ status: 'passage_not_found', comments: [{ author: 'helper', text: 'Odd place.' }] });
+        const mine: any = await tools('find_comments', { author: 'user' }, { toolCallId: 'x' });
+        expect(mine.threads.map((thread: any) => thread.comments[0].text)).toEqual(['Mine']);
+        expect(((await tools('get_comments', { note_id: 'Proposal' }, { toolCallId: 'x' })) as any).total).toBe(3);
+    });
+});
+
 describe('the comment tools leave alone', () => {
     const passage = 'First claim about bees.';
     const anchor = captureAnchor('Proposal.md', PROPOSAL, { from: 0, to: passage.length });

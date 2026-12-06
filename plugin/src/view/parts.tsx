@@ -51,6 +51,7 @@ import IconButton from '@beaver/agent-ui/primitives/IconButton';
 import MenuButton from '@beaver/agent-ui/primitives/MenuButton';
 import Tooltip from '@beaver/agent-ui/primitives/Tooltip';
 import type AlphainOPlugin from '../main';
+import { copyText, writeClipboard } from '../clipboard';
 import { t, tn } from '../i18n';
 import { Markdown } from './Markdown';
 import { prepareAnswerMarkdown } from './markdownFixes';
@@ -733,7 +734,11 @@ function CopyAnswerButton({ text }: { text: string }) {
             ariaLabel={t('Copy')}
             onClick={(event) => {
                 event.stopPropagation();
-                void navigator.clipboard.writeText(text).then(() => {
+                void writeClipboard(text, event.currentTarget.ownerDocument).then((done) => {
+                    if (!done) {
+                        new Notice(t('Could not copy.'));
+                        return;
+                    }
                     setCopied(true);
                     window.setTimeout(() => setCopied(false), 600);
                 });
@@ -770,15 +775,15 @@ export function RunFooter(props: {
         : t('Retry');
     const menuItems = [
         // As AlphainZ copies an answer: its text and a line for each step it took.
-        { label: t('Copy'), onClick: () => void navigator.clipboard.writeText(answerWithSteps(run) || answer).then(() => new Notice(t('Copied'))) },
+        { label: t('Copy'), onClick: () => copyText(answerWithSteps(run) || answer) },
         { label: t('Save as note'), onClick: () => void plugin.saveAnswerAsNote(question, noteText()), disabled: !answer },
         { label: t('Insert into the open note'), onClick: () => plugin.insertIntoOpenNote(answer), disabled: !answer },
         {
             label: t('Copy link to message'),
-            onClick: () => void navigator.clipboard.writeText(plugin.chatLink(run.thread_id ?? '', run.id)).then(() => new Notice(t('Copied'))),
+            onClick: () => copyText(plugin.chatLink(run.thread_id ?? '', run.id)),
             disabled: !run.thread_id,
         },
-        { label: t('Copy message ID'), onClick: () => void navigator.clipboard.writeText(run.id).then(() => new Notice(t('Copied'))) },
+        { label: t('Copy message ID'), onClick: () => copyText(run.id) },
     ];
     const usage = run.total_usage as { input_tokens?: number; output_tokens?: number; cache_read_tokens?: number } | undefined;
     const tokens = usage ? (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0) + (usage.cache_read_tokens ?? 0) : 0;

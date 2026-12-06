@@ -593,8 +593,10 @@ class NoteCard {
             owner: this.owner,
             threadId: this.id,
             initiallyOpen: true,
-            collapsed: false,
-            foldStyle: 'none',
+            // Like the sidebar: the first three comments, the rest under "Show N more replies".
+            collapsed: true,
+            peek: 3,
+            foldStyle: 'link',
             onToggle: (next) => {
                 if (!next) rail.defer(() => rail.collapse(this.id, { focus: true }));
             },
@@ -1474,15 +1476,23 @@ export class MarginRail {
         if (this.isFolded && this.shown && el.matches(':focus-visible')) this.setOpen(true);
     }
 
-    /** Whether something in use keeps the margin open: a draft, a reply, an edit, a menu, a confirmation, an Undo. */
+    /** Whether something in use keeps the margin open: a draft, a reply, an edit, a menu, a confirmation, an Undo, selected text. */
     private holds({ keyboard = false }: { keyboard?: boolean } = {}): boolean {
         if (this.draft || (this.host.reattaching && this.cards.has(this.host.reattaching.id))) return true;
         for (const card of this.cards.values()) if (card.pending || (card.expanded && card.thread.querySelector(IN_USE))) return true;
         if (this.doc.body?.querySelector(':scope > .menu')) return true;
         if (keyboard) return false;
+        // Text selected in a comment, to copy it: folding would take it away. A click elsewhere ends it, and the fold follows.
+        if (this.holdsSelection()) return true;
         const active = this.doc.activeElement;
         if (active && this.el.contains(active) && (active.matches(':focus-visible') || active.closest('.alphaino-live-editor'))) return true;
         return Boolean(this.list.matches(':hover'));
+    }
+
+    /** The page's selection lies in the margin. */
+    private holdsSelection(): boolean {
+        const selection = this.doc.getSelection();
+        return Boolean(selection && !selection.isCollapsed && selection.rangeCount > 0 && selection.getRangeAt(0).intersectsNode(this.el));
     }
 
     /** The cursor (or a selection) is in a thread's passage: after a short rest, that thread opens. */

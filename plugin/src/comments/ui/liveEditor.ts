@@ -12,9 +12,10 @@
  * see anchor.ts for the full notice.
  */
 import { Component, Scope, type App } from 'obsidian';
-import { keymap, placeholder as placeholderExtension, type EditorView } from '@codemirror/view';
+import { EditorView, keymap, placeholder as placeholderExtension } from '@codemirror/view';
 import { Prec, type Extension } from '@codemirror/state';
 import { liveMarkdown } from './render';
+import { MentionMenu, matchingOptions, mentionOptions, mentionQueryAt, type MentionOption } from './mentions';
 
 const PREVIEW_DELAY = 150;
 
@@ -215,9 +216,32 @@ function nativeEditor(app: App, parent: HTMLElement, options: LiveEditorOptions,
             // Read-only host field.
         }
     };
+    const menu = new MentionMenu(el.ownerDocument);
+    const syncMenu = (view: EditorView) => {
+        const options = mentionOptions();
+        const selection = view.state.selection.main;
+        if (finished || !options.length || !view.hasFocus || view.composing || !selection.empty) {
+            menu.close();
+            return;
+        }
+        const line = view.state.doc.lineAt(selection.head);
+        const found = mentionQueryAt(line.text, selection.head - line.from);
+        const coords = found ? view.coordsAtPos(line.from + found.from) : null;
+        if (!found || !coords) {
+            menu.close();
+            return;
+        }
+        menu.show(matchingOptions(options, found.query), coords, (option: MentionOption) => {
+            const from = line.from + found.from;
+            const insert = `@${option.login} `;
+            view.dispatch({ changes: { from, to: view.state.selection.main.head, insert }, selection: { anchor: from + insert.length } });
+            view.focus();
+        });
+    };
     const finish = () => {
         if (finished) return;
         finished = true;
+        menu.close();
         popScope();
         release();
         try {
@@ -242,6 +266,21 @@ function nativeEditor(app: App, parent: HTMLElement, options: LiveEditorOptions,
         buildLocalExtensions() {
             const extensions = super.buildLocalExtensions();
             if (options.placeholder) extensions.push(placeholderExtension(options.placeholder));
+            // The @ menu takes its keys before anything else, while it is open.
+            extensions.push(
+                Prec.highest(
+                    keymap.of([
+                        { key: 'ArrowDown', run: () => menu.move(1) },
+                        { key: 'ArrowUp', run: () => menu.move(-1) },
+                        { key: 'Enter', run: () => menu.pick() },
+                        { key: 'Tab', run: () => menu.pick() },
+                        { key: 'Escape', run: () => menu.close() },
+                    ]),
+                ),
+                EditorView.updateListener.of((update) => {
+                    if (update.docChanged || update.selectionSet || update.focusChanged) syncMenu(update.view);
+                }),
+            );
             extensions.push(
                 Prec.highest(
                     keymap.of([
@@ -394,6 +433,42 @@ function fallbackEditor(app: App, parent: HTMLElement, options: LiveEditorOption
         options.onChange?.(input.value);
         schedule();
     });
+    const menu = new MentionMenu(doc);
+    const syncMenu = () => {
+        const options = mentionOptions();
+        const caret = input.selectionStart ?? 0;
+        const found = !finished && !composing && options.length && doc.activeElement === input && caret === input.selectionEnd ? mentionQueryAt(input.value, caret) : null;
+        if (!found) {
+            menu.close();
+            return;
+        }
+        const rect = input.getBoundingClientRect();
+        menu.show(matchingOptions(options, found.query), { left: rect.left + 8, top: rect.top, bottom: rect.bottom }, (option: MentionOption) => {
+            input.setRangeText(`@${option.login} `, found.from, input.selectionStart ?? caret, 'end');
+            input.dispatchEvent(new Event('input'));
+            input.focus({ preventScroll: true });
+        });
+    };
+    // Before the box's own keys: the @ menu's, while it is open.
+    input.addEventListener('keydown', (event) => {
+        if (!menu.isOpen || composing || event.isComposing || event.keyCode === 229) return;
+        const plain = !event.metaKey && !event.ctrlKey && !event.altKey;
+        const took =
+            event.key === 'ArrowDown' ? menu.move(1)
+            : event.key === 'ArrowUp' ? menu.move(-1)
+            : (event.key === 'Enter' || event.key === 'Tab') && plain ? menu.pick()
+            : event.key === 'Escape' ? menu.close()
+            : false;
+        if (!took) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    });
+    input.addEventListener('input', () => syncMenu());
+    input.addEventListener('click', () => syncMenu());
+    input.addEventListener('keyup', (event) => {
+        if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) syncMenu();
+    });
+    input.addEventListener('blur', () => menu.close());
     input.addEventListener('compositionstart', () => {
         composing = true;
     });
@@ -434,6 +509,7 @@ function fallbackEditor(app: App, parent: HTMLElement, options: LiveEditorOption
         destroy() {
             if (finished) return;
             finished = true;
+            menu.close();
             if (timer !== null) window.clearTimeout(timer);
             renderer.dispose();
             popScope();

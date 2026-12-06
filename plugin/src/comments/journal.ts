@@ -33,11 +33,23 @@ export const MAX_COMMENT_CHARS = 10_000;
 /** How long a deletion can be undone in place (Orbit's UNDO_MS). */
 export const UNDO_MS = 8000;
 
-/** Who wrote a comment: the user, AlphainO's assistant, or Claude through the MCP server. */
-export type CommentActor = 'user' | 'alphaino' | 'claude';
+/**
+ * Who wrote a comment: the user, AlphainO's assistant, Claude through the MCP server, or an agent connected over MCP
+ * under its own name (a login, Orbit's rule).
+ */
+export type CommentActor = 'user' | 'alphaino' | 'claude' | (string & {});
 export const ACTORS: readonly CommentActor[] = ['user', 'alphaino', 'claude'];
 
-export type JournalEntity = 'comment' | 'reaction';
+export type JournalEntity = 'comment' | 'reaction' | 'request';
+
+/**
+ * How an agent connected over MCP stands with an ask (a comment that asks it): A2A's task states. The agent writes its
+ * own progress; the user writes `rejected` ("Ignore") and `submitted` with `until` ("Later") from the board.
+ */
+export type RequestState = 'submitted' | 'working' | 'input-required' | 'completed' | 'failed' | 'rejected' | 'canceled';
+export const REQUEST_STATES: readonly RequestState[] = ['submitted', 'working', 'input-required', 'completed', 'failed', 'rejected', 'canceled'];
+/** A request's note (what the agent says about its state): one or two sentences. */
+export const MAX_REQUEST_NOTE_CHARS = 500;
 export type ReactionValue = 'like' | 'dislike' | 'neutral';
 export const REACTION_VALUES: readonly ReactionValue[] = ['like', 'dislike', 'neutral'];
 
@@ -49,7 +61,7 @@ export interface CommentEvent {
     actor: string;
     at: string;
     parents: string[];
-    patch: Partial<CommentFields> & Partial<ReactionFields>;
+    patch: Partial<CommentFields> & Partial<ReactionFields> & Partial<RequestFields>;
 }
 
 export interface CommentFields {
@@ -67,6 +79,17 @@ export interface ReactionFields {
     value: ReactionValue;
 }
 
+export interface RequestFields {
+    commentId: string;
+    state: RequestState;
+    /** What the agent says about the state ("Reading the paper", why it failed); '' for none. */
+    note: string;
+    /** For `submitted`: not before this time (ISO); '' for now. */
+    until: string;
+    /** The computer the change was made on ('mac', 'windows', …); '' when not said. */
+    device: string;
+}
+
 export interface CommentRecord extends CommentFields {
     id: string;
     /** The actor of the record's first event. */
@@ -76,6 +99,18 @@ export interface CommentRecord extends CommentFields {
     /** The events no other event of this record follows. */
     heads: string[];
     /** Every event, in the order they were applied. */
+    history: CommentEvent[];
+}
+
+/** An agent's request record: its state on one ask. */
+export interface RequestRecord extends RequestFields {
+    /** `<comment id>--<agent login>`. */
+    id: string;
+    agent: string;
+    /** Who made the latest change: the agent, or the user. */
+    by: string;
+    updatedAt: string;
+    heads: string[];
     history: CommentEvent[];
 }
 
@@ -92,7 +127,51 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** Orbit's login rule, which AlphainO's actors (user, alphaino, claude) follow. */
 const LOGIN = /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
 const COMMENT_FIELDS = new Set(['taskId', 'text', 'deleted', 'documentId', 'parentId', 'anchor', 'resolved', 'decisionId']);
+
+const ANCHOR_TEXTS = ['path', 'documentKey', 'documentHash', 'textHash', 'quote', 'prefix', 'suffix'] as const;
+
+/** A place as the anchor code reads it: every field there, of its type, the offsets in order. */
+function isAnchor(value: unknown): value is CommentAnchor {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const anchor = value as Record<string, unknown>;
+    if (anchor.kind !== 'document' && anchor.kind !== 'range') return false;
+    if (!ANCHOR_TEXTS.every((key) => typeof anchor[key] === 'string') || !anchor.path) return false;
+    const { from, to } = anchor;
+    return Number.isInteger(from) && Number.isInteger(to) && (from as number) >= 0 && (from as number) <= (to as number);
+}
+
+/**
+ * Whether a comment field's value can be taken. One that cannot (a number for the text, a string for the place, as
+ * another program might write) is left out of the fold, so the rest of its event still counts.
+ */
+function fieldValueFits(key: string, value: unknown): boolean {
+    switch (key) {
+        case 'deleted':
+        case 'resolved':
+            return typeof value === 'boolean';
+        case 'anchor':
+            return value === null || isAnchor(value);
+        default:
+            return typeof value === 'string';
+    }
+}
+
 const REACTION_FIELDS = new Set(['commentId', 'value']);
+const REQUEST_FIELDS = new Set(['commentId', 'state', 'note', 'until', 'device']);
+
+/** Whether a request field's value can be taken (as for comments: one that cannot is left out of the fold). */
+function requestValueFits(key: string, value: unknown): boolean {
+    switch (key) {
+        case 'state':
+            return REQUEST_STATES.includes(value as RequestState);
+        case 'note':
+            return typeof value === 'string' && value.length <= MAX_REQUEST_NOTE_CHARS;
+        case 'until':
+            return value === '' || (typeof value === 'string' && !Number.isNaN(Date.parse(value)));
+        default:
+            return typeof value === 'string';
+    }
+}
 
 /** A reaction's id, `<comment id>--<actor>`, split; null when it is not one. */
 export function reactionIdParts(id: string): { commentId: string; actor: string } | null {
@@ -116,7 +195,7 @@ export function validEvent(value: unknown): CommentEvent | null {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     const event = value as CommentEvent;
     if (event.schema !== COMMENT_EVENT_SCHEMA) return null;
-    if (event.entity !== 'comment' && event.entity !== 'reaction') return null;
+    if (event.entity !== 'comment' && event.entity !== 'reaction' && event.entity !== 'request') return null;
     if (typeof event.id !== 'string' || !UUID.test(event.id)) return null;
     if (typeof event.actor !== 'string' || !event.actor) return null;
     if (typeof event.at !== 'string' || Number.isNaN(Date.parse(event.at))) return null;
@@ -125,6 +204,14 @@ export function validEvent(value: unknown): CommentEvent | null {
     if (event.entity === 'comment') {
         if (typeof event.entityId !== 'string' || !UUID.test(event.entityId)) return null;
         if (!Object.keys(event.patch).every((key) => COMMENT_FIELDS.has(key))) return null;
+        return event;
+    }
+    if (event.entity === 'request') {
+        // A request: written by its agent or by the user, and it names the comment its id starts with.
+        const parts = reactionIdParts(event.entityId);
+        if (!parts || (event.actor !== parts.actor && event.actor !== 'user')) return null;
+        if (!Object.keys(event.patch).every((key) => REQUEST_FIELDS.has(key))) return null;
+        if ('commentId' in event.patch && event.patch.commentId !== parts.commentId) return null;
         return event;
     }
     // A reaction: only its own actor writes it, and it names the comment its id starts with.
@@ -195,7 +282,7 @@ export function foldEvents(events: Iterable<CommentEvent>): Map<string, CommentR
         const fields: CommentFields = { ...DEFAULTS };
         for (const event of ordered) {
             for (const [key, value] of Object.entries(event.patch)) {
-                if (key in fields) (fields as unknown as Record<string, unknown>)[key] = value;
+                if (key in fields && fieldValueFits(key, value)) (fields as unknown as Record<string, unknown>)[key] = value;
             }
         }
         records.set(id, {
@@ -302,6 +389,25 @@ export function foldReactions(events: Iterable<CommentEvent>): Map<string, React
             heads: headsOf(list),
             history: ordered,
         });
+    }
+    return records;
+}
+
+/** Every agent's request record the events describe; a value of the wrong type is left out, as for comments. */
+export function foldRequests(events: Iterable<CommentEvent>): Map<string, RequestRecord> {
+    const records = new Map<string, RequestRecord>();
+    for (const [id, list] of byRecord(events, 'request')) {
+        const parts = reactionIdParts(id);
+        if (!parts) continue;
+        const ordered = causalOrder(list);
+        const fields: RequestFields = { commentId: parts.commentId, state: 'submitted', note: '', until: '', device: '' };
+        for (const event of ordered) {
+            for (const [key, value] of Object.entries(event.patch)) {
+                if (key !== 'commentId' && key in fields && requestValueFits(key, value)) (fields as unknown as Record<string, unknown>)[key] = value;
+            }
+        }
+        const last = ordered[ordered.length - 1];
+        records.set(id, { ...fields, id, agent: parts.actor, by: last.actor, updatedAt: last.at, heads: headsOf(list), history: ordered });
     }
     return records;
 }

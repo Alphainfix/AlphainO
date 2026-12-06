@@ -20,6 +20,7 @@
  * and renames one ("2026-12 2", "purged 2"); both are read.
  */
 import type { FileAdapter } from '../store/conversations';
+import type { LocalCommentChange } from '../agents/inbox';
 import { anchorPath, validateAnchor, type CommentAnchor } from './anchor';
 import {
     COMMENT_EVENT_SCHEMA,
@@ -28,7 +29,9 @@ import {
     followMoves,
     foldEvents,
     foldReactions,
+    foldRequests,
     isCommentId,
+    MAX_REQUEST_NOTE_CHARS,
     monthOf,
     reactionId,
     reactionSummary,
@@ -46,6 +49,9 @@ import {
     type JournalEntity,
     type ReactionFields,
     type ReactionRecord,
+    type RequestFields,
+    type RequestRecord,
+    type RequestState,
     type ReactionSummary,
     type ReactionValue,
 } from './journal';
@@ -60,6 +66,27 @@ function baseName(path: string): string {
 
 export class CommentError extends Error {}
 
+/** Orbit's login rule, which every author follows. */
+const ACTOR_LOGIN = /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
+
+/** Reads files `limit` at a time; each answer in its file's place, null where a read failed. */
+async function readEach(paths: string[], read: (path: string) => Promise<string>, limit = 8): Promise<Array<string | null>> {
+    const texts: Array<string | null> = paths.map(() => null);
+    let next = 0;
+    const worker = async () => {
+        while (next < paths.length) {
+            const index = next++;
+            try {
+                texts[index] = await read(paths[index]);
+            } catch {
+                texts[index] = null;
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, paths.length) }, () => worker()));
+    return texts;
+}
+
 export class CommentStore {
     private readonly events = new Map<string, CommentEvent>();
     private readonly seenFiles = new Set<string>();
@@ -67,6 +94,8 @@ export class CommentStore {
     private allRecords = new Map<string, CommentRecord>();
     private records = new Map<string, CommentRecord>();
     private reactionRecords = new Map<string, ReactionRecord>();
+    /** Agents' request records on comments that are shown (a hidden comment's are left out). */
+    private requestRecords = new Map<string, RequestRecord>();
     private threadList: CommentThread[] = [];
     /** Every thread, hidden ones included. */
     private allThreadList: CommentThread[] = [];
@@ -76,7 +105,10 @@ export class CommentStore {
     /** `<kind>/<id>` → the earliest receipt hiding it. */
     private hiddenBy = new Map<string, string>();
     private readonly listeners = new Set<() => void>();
+    private readonly writeListeners = new Set<(change: LocalCommentChange) => void>();
     private loading: Promise<void> | null = null;
+    /** Bumped by `reset`: a read that began before it (of the old data folder) keeps nothing it read. */
+    private generation = 0;
     /** One more read, asked for while a read was running. */
     private reloading: Promise<void> | null = null;
     private writes: Promise<unknown> = Promise.resolve();
@@ -94,6 +126,26 @@ export class CommentStore {
 
     private purgedFolder(): string {
         return `${this.folder()}/${PURGED}`;
+    }
+
+    /**
+     * Be told of each change made here through this store (not of what is read
+     * in from other computers); returns the unsubscribe. Asking an agent in a
+     * comment uses it: only what was done on this computer is sent.
+     */
+    onLocalWrite(listener: (change: LocalCommentChange) => void): () => void {
+        this.writeListeners.add(listener);
+        return () => this.writeListeners.delete(listener);
+    }
+
+    private wrote(change: LocalCommentChange): void {
+        for (const listener of this.writeListeners) {
+            try {
+                listener(change);
+            } catch {
+                // A listener's failure never fails the write.
+            }
+        }
     }
 
     /** Be told when the comments change; returns the unsubscribe. */
@@ -132,6 +184,7 @@ export class CommentStore {
 
     /** Forget everything read, e.g. after the data folder moved. */
     reset(): void {
+        this.generation += 1;
         this.events.clear();
         this.seenFiles.clear();
         this.receipts.clear();
@@ -180,6 +233,31 @@ export class CommentStore {
         return receipt ? { receipt: receipt.id, actor: receipt.actor, at: receipt.at } : null;
     }
 
+    /** An agent's request record on a comment, or null (no state written yet: a new ask). */
+    request(commentId: string, agent: string): RequestRecord | null {
+        return this.requestRecords.get(reactionId(commentId, agent)) ?? null;
+    }
+
+    /**
+     * Record an agent's state on an ask: the agent's own progress, or the user's "Ignore"/"Later" from the board.
+     * Only the agent or the user writes it; the comment must be shown (not hidden by a receipt).
+     */
+    async setRequest(options: { actor: CommentActor; commentId: string; agent: string; state: RequestState; note?: string; until?: string; device?: string }): Promise<RequestRecord> {
+        if (options.actor !== options.agent && options.actor !== 'user') throw new CommentError('Only the agent or the user records its state.');
+        const comment = this.records.get(options.commentId);
+        if (!comment) throw new CommentError('This comment is unavailable.');
+        const note = (options.note ?? '').trim();
+        if (note.length > MAX_REQUEST_NOTE_CHARS) throw new CommentError(`The note is longer than ${MAX_REQUEST_NOTE_CHARS} characters.`);
+        const until = options.until ?? '';
+        if (until && Number.isNaN(Date.parse(until))) throw new CommentError('`until` is not a time.');
+        const id = reactionId(comment.id, options.agent);
+        const current = this.requestRecords.get(id);
+        const patch: Partial<RequestFields> = { state: options.state, note, until, device: options.device ?? '' };
+        if (!current) patch.commentId = comment.id;
+        await this.append('request', id, options.actor, current?.heads ?? [], patch);
+        return this.requestRecords.get(id) as RequestRecord;
+    }
+
     /** Likes, dislikes and the actor's own choice on a comment. */
     reactions(commentId: string, actor: string): ReactionSummary {
         return reactionSummary(this.reactionRecords.values(), commentId, actor);
@@ -220,6 +298,7 @@ export class CommentStore {
         await this.append('comment', id, options.actor, [], { taskId: '', text, deleted: false, documentId: id, anchor: options.anchor });
         const thread = this.thread(id);
         if (!thread) throw new CommentError('The comment was written but could not be read back.');
+        this.wrote({ actor: options.actor, kind: 'thread', id });
         return thread;
     }
 
@@ -234,6 +313,7 @@ export class CommentStore {
         const text = checkedText(options.text);
         const id = this.idFor(options.id);
         await this.append('comment', id, options.actor, [], { taskId: '', text, deleted: false, documentId: thread.root.id, parentId });
+        this.wrote({ actor: options.actor, kind: 'reply', id });
         return this.records.get(id) as CommentRecord;
     }
 
@@ -245,6 +325,7 @@ export class CommentStore {
         const text = checkedText(options.text);
         if (text === record.text && !record.deleted) return record;
         await this.append('comment', record.id, options.actor, record.heads, { text, deleted: false });
+        this.wrote({ actor: options.actor, kind: 'edit', id: record.id });
         return this.records.get(record.id) as CommentRecord;
     }
 
@@ -254,6 +335,7 @@ export class CommentStore {
         if (!thread) throw new CommentError('There is no such comment thread.');
         if (thread.root.resolved !== options.resolved) {
             await this.append('comment', thread.root.id, options.actor, thread.root.heads, { resolved: options.resolved });
+            this.wrote({ actor: options.actor, kind: 'resolve', threadId: thread.root.id, resolved: options.resolved });
         }
         return this.thread(thread.root.id) as CommentThread;
     }
@@ -267,7 +349,10 @@ export class CommentStore {
         const record = this.records.get(options.id);
         if (!record) throw new CommentError('There is no such comment.');
         if (record.owner !== options.actor && options.actor !== 'user') throw new CommentError('Only the author of a comment can delete it.');
-        if (record.deleted !== options.deleted) await this.append('comment', record.id, options.actor, record.heads, { deleted: options.deleted });
+        if (record.deleted !== options.deleted) {
+            await this.append('comment', record.id, options.actor, record.heads, { deleted: options.deleted });
+            this.wrote({ actor: options.actor, kind: options.deleted ? 'delete' : 'undo', id: record.id });
+        }
         return this.records.get(record.id) as CommentRecord;
     }
 
@@ -303,6 +388,7 @@ export class CommentStore {
             this.receiptPaths.set(receipt.id, [path]);
             this.refold();
         });
+        this.wrote({ actor: options.actor, kind: 'purge', id: record.id });
         return receipt.id;
     }
 
@@ -328,6 +414,7 @@ export class CommentStore {
             this.receiptPaths.delete(hidden.receipt);
             this.refold();
         });
+        this.wrote({ actor: options.actor, kind: 'undo', id: options.id });
     }
 
     /** Point a thread at another place: a new passage, or the same passage after its note moved. */
@@ -380,35 +467,69 @@ export class CommentStore {
 
     private async readNewFiles(): Promise<void> {
         const folder = this.folder();
+        const generation = this.generation;
         let changed = false;
         if (await this.adapter.exists(folder)) {
             // Events: in every folder but the receipts' (and hidden ones).
-            for (const sub of (await this.adapter.list(folder)).folders) {
+            for (const sub of await this.listFolders(folder)) {
                 const name = baseName(sub);
                 if (name.startsWith('.') || name.startsWith(PURGED)) continue;
-                const { files } = await this.adapter.list(sub);
-                for (const file of files) {
-                    if (this.seenFiles.has(file) || !EVENT_FILE.test(baseName(file))) continue;
+                const files = await this.listFiles(sub);
+                // Gone or not listable this time (see listFiles): the other folders' events are still taken.
+                if (!files) continue;
+                const fresh = files.filter((file) => !this.seenFiles.has(file) && EVENT_FILE.test(baseName(file)));
+                // A first load is every event file there is: read a few at a time (one by one is slow on Windows),
+                // then take them in the order they were listed.
+                const texts = await readEach(fresh, (file) => this.adapter.read(file));
+                // The data folder changed meanwhile: what was read belongs to the old one.
+                if (generation !== this.generation) return;
+                fresh.forEach((file, index) => {
+                    const text = texts[index];
+                    // Unreadable for now; tried again on the next load.
+                    if (text === null) return;
                     try {
-                        const event = validEvent(JSON.parse(await this.adapter.read(file)));
+                        const event = validEvent(JSON.parse(text));
                         // A file still being written (or half-synced) is read again next time.
-                        if (!event) continue;
+                        if (!event) return;
                         this.seenFiles.add(file);
                         if (!this.events.has(event.id)) {
                             this.events.set(event.id, event);
                             changed = true;
                         }
                     } catch {
-                        // Unreadable for now; tried again on the next load.
+                        // Not JSON yet (half-written or half-synced); tried again on the next load.
                     }
-                }
+                });
             }
         }
         // Receipts: listed every time, since Undo (here or on another computer) removes one. They are read in the
         // write queue, so a listing taken before a Delete permanently or an Undo made here cannot undo it.
         await this.queued(async () => {
+            if (generation !== this.generation) return;
             if ((await this.readReceipts()) || changed) this.refold();
         });
+    }
+
+    /**
+     * A folder's subfolders; none when it cannot be listed. Listing a folder looks at each entry after reading the
+     * folder, so it fails when a file goes in between: a sync tool's temporary file renamed into place, say. That
+     * file's going is a change the watcher reports, so the folder is listed again on the next load.
+     */
+    private async listFolders(folder: string): Promise<string[]> {
+        try {
+            return (await this.adapter.list(folder)).folders;
+        } catch {
+            return [];
+        }
+    }
+
+    /** A folder's files; null when it cannot be listed (see listFolders). */
+    private async listFiles(folder: string): Promise<string[] | null> {
+        try {
+            return (await this.adapter.list(folder)).files;
+        } catch {
+            return null;
+        }
     }
 
     /** The receipts as their folders hold them now; whether that differs from what was known. */
@@ -416,9 +537,18 @@ export class CommentStore {
         const receipts = new Map<string, DeletionReceipt>();
         const paths = new Map<string, string[]>();
         const folder = this.folder();
-        const subfolders = (await this.adapter.exists(folder)) ? (await this.adapter.list(folder)).folders : [];
+        let subfolders: string[] = [];
+        try {
+            if (await this.adapter.exists(folder)) subfolders = (await this.adapter.list(folder)).folders;
+        } catch {
+            // Not listable this time (see listFolders): the receipts known stay, until the next load lists them.
+            return false;
+        }
         for (const sub of subfolders.filter((path) => baseName(path).startsWith(PURGED))) {
-            for (const file of (await this.adapter.list(sub)).files) {
+            const files = await this.listFiles(sub);
+            // A receipt missed here would show its comments again, so the receipts known stay until a full listing.
+            if (!files) return false;
+            for (const file of files) {
                 const name = baseName(file);
                 if (!EVENT_FILE.test(name)) continue;
                 let receipt = receipts.get(name.slice(0, -5)) ?? this.receipts.get(name.slice(0, -5)) ?? null;
@@ -454,9 +584,17 @@ export class CommentStore {
         followMoves(this.allRecords);
         this.records = new Map([...this.allRecords].filter(([id]) => !hiddenBy.has(`comment/${id}`)));
         this.reactionRecords = new Map([...foldReactions(this.events.values())].filter(([id, record]) => !hiddenBy.has(`reaction/${id}`) && this.records.has(record.commentId)));
+        // Requests are never in a receipt (readers that know only comments and reactions take receipts too): a hidden
+        // comment's requests go with it.
+        this.requestRecords = new Map([...foldRequests(this.events.values())].filter(([, record]) => this.records.has(record.commentId)));
         this.threadList = threadsOf(this.records);
         this.allThreadList = threadsOf(this.allRecords);
         this.notify();
+    }
+
+    /** Once every write queued so far has been made (or failed): what a listener leaving at unload waits for. */
+    settled(): Promise<void> {
+        return this.writes.then(() => undefined);
     }
 
     /**
@@ -470,12 +608,14 @@ export class CommentStore {
     }
 
     /** Write one event and take it in, in its turn. */
-    private append(entity: JournalEntity, entityId: string, actor: CommentActor, parents: string[], patch: Partial<CommentFields> & Partial<ReactionFields>): Promise<void> {
+    private append(entity: JournalEntity, entityId: string, actor: CommentActor, parents: string[], patch: Partial<CommentFields> & Partial<ReactionFields> & Partial<RequestFields>): Promise<void> {
         return this.queued(() => this.write(entity, entityId, actor, parents, patch));
     }
 
     /** Write one event and take it in; called from work already in the write queue. */
-    private async write(entity: JournalEntity, entityId: string, actor: CommentActor, parents: string[], patch: Partial<CommentFields> & Partial<ReactionFields>): Promise<void> {
+    private async write(entity: JournalEntity, entityId: string, actor: CommentActor, parents: string[], patch: Partial<CommentFields> & Partial<ReactionFields> & Partial<RequestFields>): Promise<void> {
+        // Every author is a login (Orbit's rule): AlphainO's own three, or an agent's name.
+        if (!ACTOR_LOGIN.test(actor)) throw new CommentError('Not a name a comment can be written under.');
         const at = this.now().toISOString();
         const event: CommentEvent = { schema: COMMENT_EVENT_SCHEMA, id: this.newId(), entity, entityId, actor, at, parents: [...parents], patch };
         const json = `${JSON.stringify(event)}\n`;

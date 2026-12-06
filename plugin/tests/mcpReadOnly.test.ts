@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { MCP_ADDITIVE_TOOLS, MCP_READ_ONLY_TOOLS, MCP_WRITE_TOOLS, isDestructiveTool, isReadOnlyTool } from '../src/mcp/readOnly';
 import { commentToolSchemas } from '../src/comments/tools';
+import { requestToolSchemas } from '../src/agents/requestTools';
 import { EDIT_NOTE_SCHEMA, EDIT_STATUS_SCHEMA } from '../src/edits/tool';
 import { CREATE_NOTE_SCHEMA } from '../src/tools/createNote';
 import { imageToolSchemas } from '../src/tools/imageTools';
@@ -16,6 +17,8 @@ const offered = [
     CREATE_NOTE_SCHEMA,
     EDIT_NOTE_SCHEMA,
     EDIT_STATUS_SCHEMA,
+    // An agent that connects under its name (Settings → Agents) also gets these.
+    ...requestToolSchemas(),
 ].map((schema) => schema.name);
 
 describe('which MCP tools only read', () => {

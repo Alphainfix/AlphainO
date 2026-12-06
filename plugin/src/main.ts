@@ -1,13 +1,20 @@
 /**
  * AlphainO: AlphainZ's research assistant, in Obsidian's right sidebar.
  */
-import { FileSystemAdapter, MarkdownView, Notice, Plugin, TFile, TFolder, View, addIcon, type Editor, type WorkspaceLeaf, type WorkspaceSplit } from 'obsidian';
+import { FileSystemAdapter, MarkdownView, Notice, Platform, Plugin, TFile, TFolder, View, addIcon, type Editor, type WorkspaceLeaf, type WorkspaceSplit } from 'obsidian';
 import { watch, type FSWatcher } from 'fs';
 import * as nodePath from 'path';
 import { PROVIDER_PRESETS, type ProviderPresetId } from '@beaver/agent-llm/openAICompatible';
 import { readRunLimits } from '@beaver/agent-llm/runLimits';
 import { buildChatProvider, type BuiltProvider } from './agent/provider';
 import { nodeFetch } from './agent/nodeFetch';
+import { AGENTS_KEY, AgentInbox, BODY_ASKS_KEY, OUTBOX_KEY, agentTokenSecret, normalizeAgents, type AgentConfig, type FetchLike } from './agents/inbox';
+import { connectedStatuses } from './agents/asks';
+import { REQUEST_WRITE_TOOLS, createRequestToolDispatcher, requestToolSchemas } from './agents/requestTools';
+import type { AgentSettingsHost } from './agents/settingsSection';
+import { setAgentStatusSource } from './comments/ui/agentStatus';
+import { setAgentNameSource } from './comments/ui/dom';
+import { setMentionSource } from './comments/ui/mentions';
 import { buildSystemPrompt, type SystemPromptOptions } from './agent/systemPrompt';
 import type { AttachedImage, Quote } from './agent/quote';
 import { explainPrompt } from './agent/explain';
@@ -17,9 +24,11 @@ import { KeptSelection } from './context/keptSelection';
 import { isExcludedPath } from './search/paths';
 import { LINE_END_ATTR, LINE_START_ATTR, liveSectionInfo } from './context/readingSelection';
 import { CommentStore } from './comments/store';
+import { isCommentId } from './comments/journal';
 import { commentToolSchemas, createCommentToolDispatcher } from './comments/tools';
 import { CommentsView, VIEW_TYPE_COMMENTS, type CommentDraft } from './comments/CommentsView';
 import { CommentsController } from './comments/controller';
+import { askLine, createAgentSuggest, createBodyAsks } from './comments/bodyAsks';
 import { commentSettingsFrom } from './comments/ui/types';
 import type { CommentAnchor } from './comments/anchor';
 import type { EditorView } from '@codemirror/view';
@@ -67,6 +76,8 @@ const ZOTERO_SEEN_KEY = 'alphaino-zotero-seen';
  */
 const CHAT_PLACED_KEY = 'alphaino-chat-placed';
 const COMMENTS_PLACED_KEY = 'alphaino-comments-placed';
+/** The tabs open when AlphainO was last turned off, to put back when it is turned on (this computer only). */
+const TABS_TO_RESTORE_KEY = 'alphaino-tabs-to-restore';
 /** Local storage key: the vault's permissions as this computer last read or set them (settings.ts, startupSettings). */
 const PERMISSIONS_KEPT_KEY = 'alphaino-permissions';
 
@@ -105,6 +116,38 @@ const MCP_INSTRUCTIONS = [
     '## Citations',
     'Name notes with the `link` the results give, e.g. `[[Folder/Note#Heading]]`, so the user can open them in Obsidian.',
 ].join('\n');
+
+/** What an agent that connects under its name (Settings → Agents) is told besides MCP_INSTRUCTIONS. */
+function agentInstructions(login: string): string {
+    return [
+        MCP_INSTRUCTIONS.replace('signed as Claude', `signed with your name (@${login})`),
+        '',
+        '## Requests',
+        `The user asks you in comments on their notes, with @${login} or by replying to a comment of yours. \`list_requests\` lists`,
+        'the ones with work left, oldest first. For each: `update_request` with state "working", do what it asks (read the note and',
+        'search the vault first), then `answer_request` with your answer, which goes into the thread. If you need the user to decide',
+        'something, ask it with `answer_request` and state "input-required": the request comes back once they answer. If you cannot',
+        'do it, `update_request` with "failed" and say why. Write in the language of the request.',
+        '',
+        `A request with "in_body": true was typed in the note's text: @${login} at \`line\`, alone or followed by what the user wants.`,
+        'Read the note around it (the heading it is under, the paragraphs before and after) to see what is wanted, then decide:',
+        '- Something to put in the note (complete, rewrite, translate, tidy, write a section, fill in references…): change the note',
+        `  with \`edit_note\`, putting what you wrote where the @${login} and its request were (they go), change nothing else the user`,
+        '  wrote, then `answer_request` with one or two sentences on what you changed.',
+        '- An answer, an opinion, a check, or something the user must decide: answer in the thread with `answer_request` and leave',
+        `  the note alone (the @${login} stays; the user removes it).`,
+        `If "marker_present" is false, the user took the @${login} out: \`update_request\` with "completed" and a short note, nothing else.`,
+    ].join('\n');
+}
+
+/** This computer's kind, kept with what an agent records (`device`). */
+function platformName(): string {
+    try {
+        return Platform.isMacOS ? 'mac' : Platform.isWin ? 'windows' : Platform.isLinux ? 'linux' : 'other';
+    } catch {
+        return 'other';
+    }
+}
 
 /** How the model is told to use the comments (it reads English). */
 const COMMENT_GUIDANCE = [
@@ -169,12 +212,18 @@ export default class AlphainOPlugin extends Plugin {
     private keptSelection!: KeptSelection;
     /** The comment threads on the vault's notes (Orbit's journal, in the data folder). */
     comments!: CommentStore;
+    /** Asks to agents written in comments here (Settings → Agents); see src/agents/inbox. */
+    agentInbox!: AgentInbox;
+    private agentList: AgentConfig[] = [];
+    private agentsChangedTimer: number | null = null;
     /** Orbit Comments' surfaces: threads, the margin, marks, the selection pill, the floating card, Reading view. */
     commentsUI!: CommentsController;
     private commentsWatcher: FSWatcher | null = null;
     private commentsWatchTimer: number | null = null;
     /** The comments folder watched, or waited for while it is not there yet (vault path); null before the first watch. */
     private commentsWatched: string | null = null;
+    /** The data folder a rename just moved it to: the same comments, so they are not read from scratch. */
+    private dataFolderFollowed: string | null = null;
     private commentsRetryTimer: number | null = null;
     /** Whether the saved layout had AlphainO's tabs when the plugin loaded (placeViewsOnce). */
     private tabsInLayout = { chat: false, comments: false };
@@ -248,6 +297,7 @@ export default class AlphainOPlugin extends Plugin {
         this.addReviewCommands();
         // The comment threads come before any comment tool: a tool set keeps the store it is given.
         this.comments = new CommentStore(this.app.vault.adapter, () => this.dataFolder());
+        this.startAgents();
         // Claude gets the same tools through MCP, writing comments as Claude, plus create_note.
         const claudeComments = createCommentToolDispatcher({ app: this.app, store: this.comments, actor: 'claude', getExcludedFolders: () => this.excludedFolders() });
         const createNote = createNoteDispatcher(this.app, { getExcludedFolders: () => this.excludedFolders() });
@@ -264,23 +314,44 @@ export default class AlphainOPlugin extends Plugin {
         // Pasted pictures are kept on this computer for 30 days.
         const cleanup = window.setTimeout(() => void cleanPasted().catch(() => 0), 60_000);
         this.register(() => window.clearTimeout(cleanup));
-        this.mcpTools = () => {
+        this.mcpTools = (client) => {
+            // An agent that connects under its name (Settings → Agents, "Connects to AlphainO", turned on here) writes
+            // comments as itself and gets its requests; a client that gives no name is Claude.
+            const agent = client ? this.connectedAgents().find((one) => one.login === client) : undefined;
+            if (client && !agent) return null;
+            const requests = agent
+                ? {
+                      schemas: requestToolSchemas(),
+                      dispatch: createRequestToolDispatcher({
+                          store: this.comments,
+                          agent: agent.login,
+                          device: platformName(),
+                          getExcludedFolders: () => this.excludedFolders(),
+                          noteText: (path) => this.noteText(path),
+                      }),
+                  }
+                : null;
             const combined = combineToolSets([
                 { schemas: vault.schemas(), dispatch: vault.dispatcher },
                 { schemas: noteMetaToolSchemas(), dispatch: noteMeta },
                 // MCP results carry text only here: Claude gets the search, and reads a picture it finds from the file.
                 { schemas: imageToolSchemas({ search: this.imageIndex?.active() === true, view: false }), dispatch: imagesOverMcp },
-                { schemas: commentToolSchemas(), dispatch: claudeComments },
+                {
+                    schemas: commentToolSchemas(),
+                    dispatch: agent ? createCommentToolDispatcher({ app: this.app, store: this.comments, actor: agent.login, getExcludedFolders: () => this.excludedFolders() }) : claudeComments,
+                },
+                ...(requests ? [requests] : []),
                 { schemas: [CREATE_NOTE_SCHEMA], dispatch: createNote },
                 { schemas: [EDIT_NOTE_SCHEMA, EDIT_STATUS_SCHEMA], dispatch: edit },
             ]);
             // Read only (Settings → Permissions) leaves the writing tools out over MCP too. Otherwise Claude asks the user
             // before each one (they are marked as writing), which is the approval the other levels ask for.
             if (this.settings.permissions.level === 'read_only') {
+                const writes = (name: string) => name in WRITE_TOOL_CATEGORY || (REQUEST_WRITE_TOOLS as readonly string[]).includes(name);
                 return {
-                    schemas: combined.schemas.filter((schema) => !(schema.name in WRITE_TOOL_CATEGORY)),
+                    schemas: combined.schemas.filter((schema) => !writes(schema.name)),
                     dispatch: (name: string, args: Record<string, unknown>, context: { toolCallId: string }) =>
-                        name in WRITE_TOOL_CATEGORY ? Promise.resolve({ error: READ_ONLY_ERROR }) : combined.dispatch(name, args, context),
+                        writes(name) ? Promise.resolve({ error: READ_ONLY_ERROR }) : combined.dispatch(name, args, context),
                     readOnly: isReadOnlyTool,
                     destructive: isDestructiveTool,
                 };
@@ -374,6 +445,27 @@ export default class AlphainOPlugin extends Plugin {
             notice: (message) => new Notice(message),
         });
         this.commentsUI.register();
+        // "@name" typed in a note asks that agent once its line is done (src/comments/bodyAsks.ts); the @ menu offers the names.
+        const ui = this.commentsUI;
+        const bodyAsks = createBodyAsks({
+            get active() {
+                return ui.active;
+            },
+            agents: () => new Set(this.bodyAsksOn() ? this.askableAgents().map((agent) => agent.login) : []),
+            noteOf: (view) => ui.noteOfEditor(view),
+            ask: (request) => ui.askFromBody(request),
+        });
+        this.registerEditorExtension(bodyAsks.extension);
+        // A line still being written when AlphainO is turned off or Obsidian quits is done then (registered after the
+        // comments, so it runs before they go: a plugin's cleanups run newest first).
+        this.register(() => bodyAsks.flush());
+        this.registerEvent(this.app.workspace.on('quit', () => bodyAsks.flush()));
+        this.registerEditorSuggest(
+            createAgentSuggest(this.app, (editor) => {
+                const cm = (editor as unknown as { cm?: EditorView }).cm;
+                return this.bodyAsksOn() && Boolean(cm && ui.noteOfEditor(cm));
+            }),
+        );
         // Excluded folders, the data folder or the comment settings may change in the settings or in a synced data.json.
         this.register(this.onSettingsChange(() => this.commentsUI.refresh()));
         this.addCommand({ id: 'open-comments', name: t('Open comments'), callback: () => void this.openComments() });
@@ -446,6 +538,10 @@ export default class AlphainOPlugin extends Plugin {
 
         addIcon(PANDA_ICON, PANDA_SVG);
         this.registerView(VIEW_TYPE_CHAT, (leaf) => new ChatView(leaf, this));
+        // Turned off in Settings, AlphainO loses its tabs: Obsidian detaches a user-disabled plugin's views.
+        // A plugin's cleanups run newest first, so this one, registered after both views, runs before that and
+        // notes which tabs were open; turned on again, they are put back (restoreTabs).
+        this.register(() => this.rememberTabs());
         // Links in answers show Obsidian's page preview on hover, as links in a note do.
         this.registerHoverLinkSource(VIEW_TYPE_CHAT, { display: 'AlphainO', defaultMod: false });
         this.ribbonEl = this.addRibbonIcon(PANDA_ICON, 'AlphainO', () => void this.openChat());
@@ -463,6 +559,11 @@ export default class AlphainOPlugin extends Plugin {
         // Links to a chat or one of its answers (AlphainZ's zotero://alphainz/thread/…): obsidian://alphaino?thread=…&run=…
         this.registerObsidianProtocolHandler('alphaino', (params) => {
             if (typeof params.thread === 'string' && params.thread) void this.openChatThread(params.thread, typeof params.run === 'string' && params.run ? params.run : undefined);
+            // A comment, as an agent's board links to the thread it answered in: its note at the passage, and the thread.
+            else if (isCommentId(params.comment)) {
+                const id = params.comment;
+                this.app.workspace.onLayoutReady(() => void this.openComment(id));
+            }
         });
 
         // Selection chat: ask about the passage selected in a note (editor, Reading view or PDF), or have it explained at once.
@@ -501,10 +602,15 @@ export default class AlphainOPlugin extends Plugin {
             }),
         );
 
-        // A new data folder's comments are watched instead of the old one's, once watching has begun.
+        // A new data folder's comments are watched and shown instead of the old one's, once watching has begun.
         this.settingsListeners.add(() => {
+            const followed = this.dataFolderFollowed;
+            this.dataFolderFollowed = null;
             if (this.commentsWatched === null || this.commentsWatched === this.comments.folder()) return;
             this.watchComments();
+            // Another folder: the old one's threads go, and only what the new one holds is shown. A folder that moved
+            // with a renamed folder holds the same threads, which stay on screen while it is read again.
+            if (this.dataFolder() !== followed) this.comments.reset();
             void this.comments.load();
         });
         this.app.workspace.onLayoutReady(() => {
@@ -519,10 +625,14 @@ export default class AlphainOPlugin extends Plugin {
             this.editorContext.refreshNote();
             // Watching starts before the first read, so a file that lands while it reads is read too.
             this.watchComments();
-            void this.comments.load();
+            void this.comments
+                .load()
+                .then(() => this.agentInbox.flush())
+                .then(() => this.agentInbox.refresh(true));
             void this.noteIndex?.start((ref) => this.registerEvent(ref));
             void this.imageIndex?.start((ref) => this.registerEvent(ref));
             void this.placeViewsOnce()
+                .then(() => this.restoreTabs())
                 // A comments tab opened before this rule sits right of the chat's: it moves to its left.
                 .then(() => this.withoutStealingFocus(async () => void this.placeCommentsBeforeChat()))
                 .then(() => this.updateRibbonState());
@@ -535,6 +645,7 @@ export default class AlphainOPlugin extends Plugin {
                 const moved = followRename(this.dataFolder(), oldPath, file.path);
                 if (moved) {
                     this.settings.dataFolder = moved;
+                    this.dataFolderFollowed = moved;
                     this.requestSave();
                 }
             }),
@@ -661,8 +772,37 @@ export default class AlphainOPlugin extends Plugin {
         this.addCommand({ id: 'review-reject-all', name: t('Reject all changes'), editorCheckCallback: withEditor((view) => settleAll(view, 'rejected') > 0) });
     }
 
-    /** The tools Claude gets through MCP (set up in onload). */
-    mcpTools: () => McpTools = () => ({ schemas: [], dispatch: async () => ({ error: 'Not ready.' }), readOnly: () => true });
+    /** The tools an MCP client gets (set up in onload): `client` is the name it connects under, '' for Claude; null for no such agent. */
+    mcpTools: (client: string) => McpTools | null = () => ({ schemas: [], dispatch: async () => ({ error: 'Not ready.' }), readOnly: () => true });
+
+    /** The agents that connect to AlphainO under their name (Settings → Agents), turned on here. */
+    connectedAgents(): AgentConfig[] {
+        return this.agentList.filter((agent) => agent.enabled && agent.mode === 'connect');
+    }
+
+    /** The agents an @ can ask here: the ones AlphainO sends to and the ones that connect, turned on. */
+    askableAgents(): AgentConfig[] {
+        return [...(this.agentInbox?.agents() ?? []), ...this.connectedAgents()];
+    }
+
+    /** Whether "@name" typed in a note asks (Settings → Agents; this computer's choice, on by default). */
+    bodyAsksOn(): boolean {
+        try {
+            return this.app.loadLocalStorage(BODY_ASKS_KEY) !== false;
+        } catch {
+            return true;
+        }
+    }
+
+    /** A note's text as it is now: its open editor's, else the saved file; null for no such note. */
+    async noteText(path: string): Promise<string | null> {
+        for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+            const view = leaf.view;
+            if (view instanceof MarkdownView && view.file?.path === path && view.getMode() === 'source') return view.editor.getValue();
+        }
+        const file = this.app.vault.getAbstractFileByPath(path);
+        return file instanceof TFile ? this.app.vault.cachedRead(file) : null;
+    }
 
     /** The MCP port: the setting, or the default. */
     mcpPort(): number {
@@ -714,8 +854,8 @@ export default class AlphainOPlugin extends Plugin {
         const server = new AlphainOMcpServer({
             port: this.mcpPort(),
             version: this.manifest.version,
-            tools: () => this.mcpTools(),
-            instructions: MCP_INSTRUCTIONS,
+            tools: (client) => this.mcpTools(client),
+            instructions: (client) => (client ? agentInstructions(client) : MCP_INSTRUCTIONS),
             log: (message) => console.warn(`[AlphainO] ${message}`),
         });
         this.mcp = server;
@@ -1151,6 +1291,15 @@ export default class AlphainOPlugin extends Plugin {
         });
     }
 
+    /** A comment from a link (obsidian://alphaino?comment=<id>): its note at its passage, and its thread, the comment flashed. */
+    async openComment(commentId: string): Promise<void> {
+        await this.comments.load();
+        const record = this.comments.anyRecord(commentId);
+        // Not here (yet): reveal says the thread is unavailable.
+        const threadId = record?.documentId || commentId;
+        await this.commentsUI.reveal(threadId, record && record.id !== threadId ? record.id : '');
+    }
+
     /** Show a thread in the comments view. */
     async openThread(threadId: string): Promise<void> {
         await this.openComments();
@@ -1279,6 +1428,99 @@ export default class AlphainOPlugin extends Plugin {
         return () => this.settingsListeners.delete(listener);
     }
 
+    /**
+     * Asking an agent with @ in a comment: the agents and the outbox are this
+     * computer's (local storage), tokens in Obsidian's secret storage.
+     */
+    private startAgents(): void {
+        this.agentList = normalizeAgents(this.app.loadLocalStorage(AGENTS_KEY));
+        const inbox = new AgentInbox({
+            agents: () => this.agentList,
+            token: (login) => this.agentToken(login),
+            loadOutbox: () => this.app.loadLocalStorage(OUTBOX_KEY),
+            saveOutbox: (value) => this.app.saveLocalStorage(OUTBOX_KEY, value),
+            fetch: nodeFetch as unknown as FetchLike,
+            comments: this.comments,
+            vault: () => this.app.vault.getName(),
+            dataFolder: () => this.dataFolder(),
+            device: platformName,
+            bodyAskLine: askLine,
+            log: (message) => console.debug(`AlphainO ${message}`),
+        });
+        this.agentInbox = inbox;
+        // Kept until the writes queued at unload are made: an ask typed in a note and flushed then is still sent (or saved to send).
+        const stopWrites = this.comments.onLocalWrite((change) => inbox.noteLocalChange(change));
+        this.register(() => void this.comments.settled().then(stopWrites));
+        setMentionSource(() => this.askableAgents().map((agent) => ({ login: agent.login, name: agent.name })));
+        setAgentNameSource((login) => inbox.agentName(login));
+        setAgentStatusSource({
+            statuses: (record) => {
+                const thread = this.comments.thread(record.id);
+                if (thread) inbox.watch(record, thread);
+                // An agent that connects keeps its state in the vault (request records); the store redraws on a change.
+                // An agent switched from sending to connecting shows only its state in the vault, not the old outbox's.
+                const connected = this.connectedAgents();
+                if (!connected.length) return inbox.statuses(record.id);
+                const logins = new Set(connected.map((agent) => agent.login));
+                return [...inbox.statuses(record.id).filter((status) => !logins.has(status.agent)), ...connectedStatuses(record, thread, this.comments, connected)];
+            },
+            subscribe: (listener) => inbox.subscribe(listener),
+        });
+        this.register(() => {
+            setMentionSource(null);
+            setAgentNameSource(null);
+            setAgentStatusSource(null);
+            if (this.agentsChangedTimer !== null) window.clearTimeout(this.agentsChangedTimer);
+            this.agentsChangedTimer = null;
+            inbox.dispose();
+        });
+        // Due sends every half minute; states every five (refresh keeps its own pace).
+        this.registerInterval(
+            window.setInterval(() => {
+                void inbox.flush().then(() => inbox.refresh());
+            }, 30_000),
+        );
+    }
+
+    /** Settings → Agents changed: tell the outbox once the typing stops (each key is a save). */
+    private agentsChanged(): void {
+        if (this.agentsChangedTimer !== null) window.clearTimeout(this.agentsChangedTimer);
+        this.agentsChangedTimer = window.setTimeout(() => {
+            this.agentsChangedTimer = null;
+            this.agentInbox.settingsChanged();
+        }, 800);
+    }
+
+    agentToken(login: string): string {
+        try {
+            return login ? (this.app.secretStorage.getSecret(agentTokenSecret(login)) ?? '').trim() : '';
+        } catch {
+            return '';
+        }
+    }
+
+    /** For Settings → Agents. */
+    agentSettingsHost(): AgentSettingsHost {
+        return {
+            agents: () => this.agentList,
+            saveAgents: (agents) => {
+                this.agentList = normalizeAgents(agents);
+                this.app.saveLocalStorage(AGENTS_KEY, this.agentList);
+                this.agentsChanged();
+            },
+            agentToken: (login) => this.agentToken(login),
+            setAgentToken: (login, token) => {
+                if (!login) return;
+                this.app.secretStorage.setSecret(agentTokenSecret(login), token);
+                this.agentsChanged();
+            },
+            fetch: nodeFetch as unknown as FetchLike,
+            mcpAddress: (login) => (this.mcpEnabled() ? `${this.mcpUrl()}?agent=${encodeURIComponent(login)}` : null),
+            bodyAsks: () => this.bodyAsksOn(),
+            setBodyAsks: (on) => this.app.saveLocalStorage(BODY_ASKS_KEY, on ? null : false),
+        };
+    }
+
     dataFolder(): string {
         return this.settings.dataFolder || defaultDataFolder(this.app.vault);
     }
@@ -1403,6 +1645,50 @@ export default class AlphainOPlugin extends Plugin {
         };
         const chat = due(CHAT_PLACED_KEY) && !this.tabsInLayout.chat && workspace.getLeavesOfType(VIEW_TYPE_CHAT).length === 0;
         const comments = due(COMMENTS_PLACED_KEY) && !this.tabsInLayout.comments && workspace.getLeavesOfType(VIEW_TYPE_COMMENTS).length === 0;
+        await this.placeTabs(chat, comments);
+    }
+
+    /** Which of AlphainO's tabs are open now, kept (on this computer) for when the plugin is turned on again. */
+    private rememberTabs(): void {
+        try {
+            const { workspace } = this.app;
+            const chat = workspace.getLeavesOfType(VIEW_TYPE_CHAT)[0];
+            const comments = workspace.getLeavesOfType(VIEW_TYPE_COMMENTS)[0];
+            // The one its tab group was showing, if either: it is shown again.
+            const isShown = (leaf: WorkspaceLeaf | undefined) => !!leaf && shownTab(leaf.parent as unknown as TabGroup) === leaf;
+            const shown = isShown(chat) ? 'chat' : isShown(comments) ? 'comments' : null;
+            this.app.saveLocalStorage(TABS_TO_RESTORE_KEY, chat || comments ? { chat: !!chat, comments: !!comments, shown } : null);
+        } catch {
+            // Nothing to put back next time.
+        }
+    }
+
+    /**
+     * Put back the tabs that were open when AlphainO was last turned off (rememberTabs), where placeViewsOnce
+     * puts them and without showing or focusing them. A tab the user had closed stays closed; one the layout
+     * still has (quitting Obsidian, or an update, keeps them) is not added twice.
+     */
+    private async restoreTabs(): Promise<void> {
+        const { workspace } = this.app;
+        const wanted = this.app.loadLocalStorage(TABS_TO_RESTORE_KEY) as { chat?: unknown; comments?: unknown; shown?: unknown } | null;
+        if (!wanted || typeof wanted !== 'object') return;
+        this.app.saveLocalStorage(TABS_TO_RESTORE_KEY, null);
+        const chat = wanted.chat === true && !this.tabsInLayout.chat && workspace.getLeavesOfType(VIEW_TYPE_CHAT).length === 0;
+        const comments = wanted.comments === true && !this.tabsInLayout.comments && workspace.getLeavesOfType(VIEW_TYPE_COMMENTS).length === 0;
+        await this.placeTabs(chat, comments);
+        // The tab its group was showing is shown again (not focused: the active pane stays where it is).
+        const type = wanted.shown === 'chat' && chat ? VIEW_TYPE_CHAT : wanted.shown === 'comments' && comments ? VIEW_TYPE_COMMENTS : '';
+        const leaf = type ? workspace.getLeavesOfType(type)[0] : undefined;
+        const group = leaf?.parent as unknown as TabGroup | undefined;
+        if (!leaf || !group || shownTab(group) === leaf) return;
+        const active = workspace.getActiveViewOfType(View)?.leaf ?? null;
+        group.selectTab?.(leaf as never);
+        if (active && active.view.containerEl.isConnected && workspace.getActiveViewOfType(View)?.leaf !== active) workspace.setActiveLeaf(active, { focus: false });
+    }
+
+    /** Add the chat's and/or the comments' tab to the right sidebar, neither shown nor focused. */
+    private async placeTabs(chat: boolean, comments: boolean): Promise<void> {
+        const { workspace } = this.app;
         if (!chat && !comments) return;
         await this.withoutStealingFocus(async () => {
             // A new tab at the end of the sidebar is neither shown nor focused, so the comments go first and the

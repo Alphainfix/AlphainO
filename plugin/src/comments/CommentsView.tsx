@@ -211,8 +211,11 @@ function CommentsPanel({ plugin }: { plugin: AlphainOPlugin }) {
     const topics = useMemo(() => (note ? ui.topics(note, text) : []), [ui, note, text, version]);
     const open = topics.filter((topic) => !topic.resolved).length;
     const shown = useMemo(() => {
+        // Unresolved lists the open threads: one resolved here leaves it at once (Resolved and All keep it, with
+        // Reopen). Only a thread being written in stays while it is, so a resolve from elsewhere does not take a reply
+        // being typed away.
         const filtered = topics.filter((topic) =>
-            settings.listFilter === 'all' ? true : settings.listFilter === 'resolved' ? topic.resolved : !topic.resolved || topic.id === focused,
+            settings.listFilter === 'all' ? true : settings.listFilter === 'resolved' ? topic.resolved : !topic.resolved || (holding && topic.id === focused),
         );
         const lineOf = (topic: ThreadTopic) => (topic.whole ? -1 : topic.source.status === 'attached' ? topic.source.line ?? 0 : topic.source.lastLine ?? Number.POSITIVE_INFINITY);
         const sorted = [...filtered].sort((a, b) =>
@@ -376,7 +379,7 @@ function ThreadCard({ plugin, topic, focused, onFocus }: { plugin: AlphainOPlugi
         if (!slot) return;
         const owner = new Component();
         owner.load();
-        const handle = renderDiscussion(slot, { host: ui, owner, threadId: topic.id, initiallyOpen: true, collapsed: true, peek: 2, foldStyle: 'link' });
+        const handle = renderDiscussion(slot, { host: ui, owner, threadId: topic.id, initiallyOpen: true, collapsed: true, peek: 3, foldStyle: 'link' });
         return () => {
             handle();
             owner.unload();

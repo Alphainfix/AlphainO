@@ -21,6 +21,8 @@ import { EditorView } from '@codemirror/view';
 import { t } from '../i18n';
 import { isExcludedPath } from '../search/paths';
 import { MAX_QUOTE, anchorPath, captureAnchor, lineAt, normalized, resolveAnchor, type AnchorResolution, type CommentAnchor } from './anchor';
+import { bodyAskLogin } from '../agents/asks';
+import { rememberAskLine, type BodyAskRequest } from './bodyAsks';
 import { createCommentsExtension, flashLines, type CommentEditors, type EditorHost } from './editorExtension';
 import type { CommentActor, CommentThread } from './journal';
 import { ReadingMarks, ReadingRails, readingPostProcessor, type ReadingHost, type SectionEntry, type SectionInfo, type Snapshot } from './reading';
@@ -251,6 +253,71 @@ export class CommentsController implements CommentsUIHost, PopoverHost, EditorHo
         if (isExcludedPath(path, this.host.excludedFolders())) return false;
         const data = this.host.dataFolder();
         return !(data && (path === data || path.startsWith(`${data}/`)));
+    }
+
+    /** The note an editor shows, when an @ typed in it can ask an agent (bodyAsks.ts): the note's own editor, on a note that takes comments. */
+    noteOfEditor(view: EditorView): { file: TFile; path: string } | null {
+        if (!this.active) return null;
+        try {
+            if (view.dom.closest('.alphaino-live-editor')) return null;
+        } catch {
+            return null;
+        }
+        for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+            const source = leaf.view;
+            if (!(source instanceof MarkdownView) || !source.file) continue;
+            const cm = (source.editor as unknown as { cm?: EditorView } | undefined)?.cm;
+            if (cm !== view) continue;
+            return this.commentable(source.file.path) ? { file: source.file, path: source.file.path } : null;
+        }
+        return null;
+    }
+
+    /**
+     * Write an ask typed in a note's text (bodyAsks.ts): a thread for the user on the @ and the rest of its line, saying
+     * that passage, unless a live ask to that agent is there already. Offsets are in `request.text`, the editor's text.
+     */
+    async askFromBody(request: BodyAskRequest): Promise<void> {
+        const file = request.file;
+        const path = file.path;
+        if (!this.active || !this.commentable(path) || this.app.vault.getAbstractFileByPath(path) !== file) return;
+        const raw = request.text;
+        const plain = (offset: number) => normalized(raw.slice(0, offset)).length;
+        const from = plain(request.from);
+        const to = plain(request.to);
+        if (to <= from) return;
+        for (const topic of this.topics(path, raw)) {
+            const source = topic.source;
+            if (topic.root.deleted || topic.resolved || source.status !== 'attached' || bodyAskLogin(topic.root) !== request.login) continue;
+            if ((source.from as number) <= from && from <= (source.to as number)) return;
+        }
+        const anchor = captureAnchor(path, raw, { from, to });
+        const id = crypto.randomUUID();
+        rememberAskLine(id, request.line);
+        try {
+            await this.store.addThread({ actor: this.actor, anchor, text: anchor.quote, id });
+        } catch (error) {
+            if (!this.active) return;
+            const message = t(error instanceof Error && error.message ? error.message : 'The action failed. Refresh and try again.');
+            this.host.notice(t('{field}: {value}', { field: t('Note comments'), value: message }));
+        }
+    }
+
+    /**
+     * The @ of an ask typed in the note was taken out by the user's own editing before anyone answered: delete the
+     * thread (the outbox withdraws it after the Undo window). A thread with an answer, a question or a report stays.
+     */
+    async askMarkerGone(threadId: string): Promise<void> {
+        const thread = this.store.thread(threadId);
+        if (!this.active || !thread || thread.root.deleted || thread.root.resolved || !bodyAskLogin(thread.root)) return;
+        if (thread.replies.some((reply) => !reply.deleted)) return;
+        await this.store.setDeleted({ actor: this.actor, id: thread.root.id, deleted: true });
+    }
+
+    /** The @ came back (undo, redo, or the line pasted where it was cut from) while the deletion can still be undone. */
+    async askMarkerBack(threadId: string): Promise<void> {
+        if (!this.active || !this.store.pendingUndo([threadId], this.actor)) return;
+        await this.store.undoDeletion({ actor: this.actor, id: threadId });
     }
 
     canWrite(threadId: string): boolean {

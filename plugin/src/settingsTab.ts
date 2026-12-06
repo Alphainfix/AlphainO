@@ -19,6 +19,7 @@ import { PluginSettingTab, Setting, normalizePath, type App } from 'obsidian';
 import type AlphainOPlugin from './main';
 import { defaultDataFolder } from './dataFolder';
 import { renderMcpSettings } from './mcp/settingsSection';
+import { renderAgentSettings, forgetAgentDrafts } from './agents/settingsSection';
 import { validPort } from './settings';
 import { SettingsPage } from './settings/SettingsPage';
 import { AlphainZError, DEFAULT_ZOTERO_PORT } from './zotero/client';
@@ -59,6 +60,8 @@ export class AlphainOSettingTab extends PluginSettingTab {
     }
 
     private teardown(): void {
+        // Agents half set up in Settings → Agents are not kept once Settings is closed or drawn afresh.
+        forgetAgentDrafts();
         this.stopTitles?.();
         this.stopTitles = null;
         this.sectionsCleanup?.();
@@ -76,6 +79,7 @@ export class AlphainOSettingTab extends PluginSettingTab {
         this.sectionsCleanup = null;
         el.empty();
         this.comments(el);
+        renderAgentSettings(el, this.plugin.agentSettingsHost(), () => this.renderSections());
         this.zotero(el);
         this.sectionsCleanup = renderMcpSettings(el, this.plugin, () => this.renderSections());
         this.storage(el);

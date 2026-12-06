@@ -222,12 +222,9 @@ body .alphaino-ui-markdown pre, .alphaino-ui-markdown .math-block, .alphaino-ui-
 body .alphaino-ui-markdown img { max-width: 100%; height: auto; }
 .alphaino-ui-markdown .frontmatter, .alphaino-ui-markdown .frontmatter-container, .alphaino-ui-markdown .metadata-container { display: none; }
 
-.alphaino-ui-clamp { position: relative; max-height: var(--alphaino-ui-clamp-height, 13.5em); overflow: hidden; }
-.alphaino-ui-clamp:not(.is-expanded) {
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 3.2em), transparent);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 3.2em), transparent);
-}
-.alphaino-ui-clamp.is-expanded { max-height: none; overflow: visible; }
+/* A long comment shows its first six lines: discussion.ts measures the lines and sets max-height between
+   the sixth and the seventh, so nothing is cut through and no fade is needed. */
+.alphaino-ui-clamp { position: relative; overflow: hidden; }
 body button.alphaino-ui-more {
   display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 6px; margin: 4px 0 0 -6px;
   border: 0; border-radius: var(--alphaino-ui-radius-s); background: transparent; box-shadow: none;
@@ -307,6 +304,7 @@ body :is(button.alphaino-ui-btn, button.alphaino-ui-icon-btn).is-busy-centred { 
 body .alphaino-ui-chip { --alphaino-ui-tone: var(--mono-rgb-100, 120, 120, 120); }
 body .alphaino-ui-chip[data-tone="green"] { --alphaino-ui-tone: var(--color-green-rgb); }
 body .alphaino-ui-chip[data-tone="orange"] { --alphaino-ui-tone: var(--color-orange-rgb); }
+body .alphaino-ui-chip[data-tone="red"] { --alphaino-ui-tone: var(--color-red-rgb); }
 
 body .alphaino-ui-chip {
   --alphaino-ui-chip-ink: color-mix(in srgb, rgb(var(--alphaino-ui-tone)) 55%, var(--text-normal));
@@ -581,8 +579,6 @@ body button.alphaino-discussion-fold:not(.is-link):focus-visible { outline: none
   content: ""; position: absolute; inset-block: -2px; inset-inline-start: calc(var(--alphaino-discussion-avatar) / 2 - 1px - var(--alphaino-discussion-column));
   width: 2px; border-radius: 1px; background: var(--background-modifier-border);
 }
-.alphaino-discussion-comment.is-peek { margin-inline-start: 0; }
-.alphaino-discussion-comment.is-peek::before { display: none; }
 .alphaino-discussion-avatar { display: flex; justify-content: center; min-width: 0; }
 .alphaino-discussion-avatar > .alphaino-person { width: var(--alphaino-discussion-avatar); height: var(--alphaino-discussion-avatar); min-width: var(--alphaino-discussion-avatar); font-size: 9px; }
 .alphaino-discussion-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -590,11 +586,15 @@ body button.alphaino-discussion-fold:not(.is-link):focus-visible { outline: none
 .alphaino-discussion-author-name { overflow: hidden; color: var(--text-normal); font-weight: 600; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .alphaino-discussion :is(.alphaino-discussion-time, .alphaino-discussion-edited, .alphaino-discussion-reply-to) { color: var(--text-faint); font-size: 12px; white-space: nowrap; }
 .alphaino-discussion-reply-to { display: none; }
-.alphaino-discussion-comment:is(.is-deep, .is-peek) .alphaino-discussion-reply-to { display: inline; }
+.alphaino-discussion-comment.is-deep .alphaino-discussion-reply-to { display: inline; }
 .alphaino-discussion-meta > .alphaino-discussion-badge { height: 18px; padding: 0 7px; font-size: 11px; }
-.alphaino-discussion-text { --alphaino-ui-clamp-height: 9.6em; }
+/* AlphainO: an ask to an agent shows where it is (Settings → Agents); the full sentence is its tooltip. */
+.alphaino-discussion-meta > .alphaino-discussion-agent { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: default; }
 .alphaino-discussion-text .alphaino-comment-render > :first-child { margin-top: 0; }
 .alphaino-discussion-text .alphaino-comment-render > :last-child { margin-bottom: 0; }
+/* A comment's text can be selected and copied (owner, 12-04): Obsidian turns selection off on its whole interface
+   (body) and back on only in notes and editors. */
+.alphaino-discussion-text { -webkit-user-select: text; user-select: text; cursor: auto; }
 .alphaino-discussion :is(pre, table, .math-block) { max-width: 100%; overflow: auto; }
 body button.alphaino-discussion-more-text { align-self: flex-start; margin-top: 0; }
 .alphaino-discussion-ghost {
@@ -619,14 +619,16 @@ body button.alphaino-discussion-more-text { align-self: flex-start; margin-top: 
 }
 .alphaino-discussion-comment:hover > .alphaino-discussion-actions, .alphaino-discussion-actions:focus-within { opacity: 1; pointer-events: auto; }
 @media (hover: none) { .alphaino-discussion-actions { position: static; justify-self: start; margin-top: 2px; border: 0; background: transparent; box-shadow: none; opacity: 1; pointer-events: auto; } }
-body button.alphaino-ui-btn.alphaino-discussion-replies {
-  display: grid; grid-template-columns: var(--alphaino-discussion-avatar) auto; column-gap: var(--alphaino-discussion-gap); align-items: center; justify-items: start;
-  align-self: flex-start; min-height: 24px; margin-inline-start: var(--alphaino-discussion-column);
-}
+/* Reply and Resolve, side by side under the thread. */
+.alphaino-discussion-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; margin-top: 2px; min-width: 0; }
 body .alphaino-discussion button.alphaino-ui-btn.alphaino-discussion-start {
   display: grid; grid-template-columns: var(--alphaino-discussion-avatar) auto; column-gap: var(--alphaino-discussion-gap); justify-content: start; align-items: center;
-  align-self: flex-start; height: 28px; padding: 0 10px 0 4px; margin: 2px 0 0 -4px; border: 0;
+  height: 28px; padding: 0 10px 0 4px; margin: 0 0 0 -4px; border: 0;
 }
+body .alphaino-discussion button.alphaino-ui-btn.alphaino-discussion-resolve { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px 0 8px; border: 0; }
+.alphaino-discussion-resolve-icon { display: inline-flex; align-items: center; color: var(--text-faint); }
+body .alphaino-discussion button.alphaino-ui-btn.alphaino-discussion-resolve:hover .alphaino-discussion-resolve-icon { color: rgb(var(--color-green-rgb)); }
+body .alphaino-discussion button.alphaino-ui-btn.alphaino-discussion-resolve[data-resolved="true"]:hover .alphaino-discussion-resolve-icon { color: var(--text-normal); }
 .alphaino-discussion-start-icon {
   display: inline-flex; align-items: center; justify-content: center; width: var(--alphaino-discussion-avatar); height: var(--alphaino-discussion-avatar);
   border-radius: 50%; background: var(--background-modifier-hover); color: var(--text-muted);
@@ -666,3 +668,40 @@ body :is(button.alphaino-ui-more.alphaino-discussion-more-text, button.alphaino-
   .cm-content .alphaino-comment-point.is-flash { animation: none; box-shadow: 0 0 0 3px rgba(var(--color-yellow-rgb), .65); }
   .alphaino-comment-reading-line.is-flash { animation: none; box-shadow: 0 0 0 3px rgba(var(--color-yellow-rgb), .5); }
 }
+
+/* AlphainO: the comment box's @ menu (src/comments/ui/mentions.ts), drawn in the window's body and placed by the
+   script, in the look of Obsidian's own link suggestions; above floating cards and modals, which a comment box can be in. */
+.alphaino-mention-menu {
+  position: fixed;
+  z-index: var(--layer-menu);
+  display: flex;
+  flex-direction: column;
+  min-width: 160px;
+  max-width: 280px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: var(--size-2-3);
+  background-color: var(--suggestion-background, var(--background-primary));
+  border: var(--border-width) solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  box-shadow: var(--shadow-s);
+  font-size: var(--font-ui-small);
+}
+.alphaino-mention-item {
+  display: flex;
+  align-items: baseline;
+  gap: var(--size-4-2);
+  padding: var(--size-2-3) var(--size-4-2);
+  border-radius: var(--radius-s);
+  cursor: var(--cursor);
+  white-space: nowrap;
+}
+.alphaino-mention-item.is-selected { background-color: var(--background-modifier-hover); }
+.alphaino-mention-name { overflow: hidden; color: var(--text-normal); text-overflow: ellipsis; }
+.alphaino-mention-login { flex: 0 0 auto; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+/* The @ menu in a note (Obsidian's suggestion list; src/comments/bodyAsks.ts). */
+.alphaino-mention-suggestion { display: flex; align-items: baseline; gap: 8px; }
+/* An ask typed in a note: where it stands, at the end of its line. */
+.markdown-source-view .alphaino-body-ask { display: inline-flex; gap: 4px; margin-inline-start: 6px; vertical-align: baseline; cursor: pointer; user-select: none; }
+.markdown-source-view .alphaino-body-ask .alphaino-ui-chip { height: 18px; }
+

@@ -1,4 +1,4 @@
-/*
+/*!
  * Comment anchors: where in a note a comment points, and how that place is
  * found again after the note changes.
  *

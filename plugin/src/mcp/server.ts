@@ -41,10 +41,13 @@ export interface McpTools {
 export interface McpServerOptions {
     port: number;
     version: string;
-    /** The tools on offer, asked on every request. */
-    tools: () => McpTools;
+    /**
+     * The tools on offer to a client, asked on every request: `client` is the name it connects under (the endpoint's
+     * `?agent=`, Settings → Agents), '' when it gave none. Null: no agent by that name connects here (404).
+     */
+    tools: (client: string) => McpTools | null;
     /** What the client is told about the server (`initialize`'s `instructions`). */
-    instructions: string;
+    instructions: string | ((client: string) => string);
     log?: (message: string) => void;
 }
 
@@ -126,8 +129,13 @@ export class AlphainOMcpServer {
         };
         const refused = this.refusal(request.headers);
         if (refused) return send(403, { error: refused });
-        const path = (request.url ?? '').split('?')[0];
+        const [path, query = ''] = (request.url ?? '').split('?');
         if (path !== MCP_PATH && path !== '/mcp') return send(404, { error: `Not found. The MCP endpoint is ${MCP_PATH}.` });
+        // An agent that connects under its name (Settings → Agents) gives it as `?agent=`.
+        const client = new URLSearchParams(query).get('agent') ?? '';
+        if (client && !this.options.tools(client)) {
+            return send(404, { error: `No agent named "${client}" connects to AlphainO. Add it in AlphainO's settings (Agents, "Connects to AlphainO") and turn it on.` });
+        }
         if (request.method !== 'POST') return send(405, { error: 'Use POST.' }, { Allow: 'POST' });
 
         let raw = '';
@@ -162,7 +170,7 @@ export class AlphainOMcpServer {
         // error, where the client would otherwise wait for its own timeout.
         let reply: { result: unknown } | { error: { code: number; message: string } };
         try {
-            reply = await this.answer(message);
+            reply = await this.answer(message, client);
         } catch (error) {
             this.options.log?.(`MCP ${String(message.method ?? 'request')} failed: ${String(error)}`);
             reply = { error: { code: -32603, message: 'AlphainO could not answer this request.' } };
@@ -170,9 +178,11 @@ export class AlphainOMcpServer {
         send(200, { jsonrpc: '2.0', id: message.id, ...reply });
     }
 
-    /** The result (or error) for one request. */
-    async answer(message: JsonRpcRequest): Promise<{ result: unknown } | { error: { code: number; message: string } }> {
+    /** The result (or error) for one request from `client` (the name it connects under, '' for none). */
+    async answer(message: JsonRpcRequest, client = ''): Promise<{ result: unknown } | { error: { code: number; message: string } }> {
         const params = message.params ?? {};
+        const toolsFor = (): McpTools => this.options.tools(client) ?? { schemas: [], dispatch: async () => ({ error: 'Not connected.' }), readOnly: () => true };
+        const { instructions } = this.options;
         switch (message.method) {
             case 'initialize': {
                 const asked = typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
@@ -181,14 +191,14 @@ export class AlphainOMcpServer {
                         protocolVersion: SUPPORTED_PROTOCOLS.includes(asked) ? asked : SUPPORTED_PROTOCOLS[0],
                         capabilities: { tools: { listChanged: false } },
                         serverInfo: { name: MCP_SERVER_NAME, title: 'AlphainO (Obsidian)', version: this.options.version },
-                        instructions: this.options.instructions,
+                        instructions: typeof instructions === 'function' ? instructions(client) : instructions,
                     },
                 };
             }
             case 'ping':
                 return { result: {} };
             case 'tools/list': {
-                const tools = this.options.tools();
+                const tools = toolsFor();
                 return {
                     result: {
                         tools: tools.schemas.map((schema) => ({
@@ -207,7 +217,7 @@ export class AlphainOMcpServer {
             case 'tools/call': {
                 const name = typeof params.name === 'string' ? params.name : '';
                 const args = params.arguments && typeof params.arguments === 'object' ? (params.arguments as Record<string, unknown>) : {};
-                const tools = this.options.tools();
+                const tools = toolsFor();
                 if (!tools.schemas.some((schema) => schema.name === name)) return { error: { code: -32602, message: `Unknown tool: ${name}` } };
                 try {
                     const value = await tools.dispatch(name, args, { toolCallId: `mcp-${Date.now().toString(36)}` });

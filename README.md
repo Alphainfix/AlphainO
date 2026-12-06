@@ -235,6 +235,9 @@ skills into [`plugin/skills/`](plugin/skills/README.md).
 
 ## Changelog
 
+- **0.0.3** (2026-12-05): ask an agent with @ in a comment or in a note's text, through its inbox or through
+  AlphainO's MCP server; long threads and long comments fold; a comment's text can be selected and copied; links
+  that open a comment.
 - **0.0.2** (2026-12-02): comments you can edit, react to and delete; permissions (Read only, Manual, Full
   access); files dragged or pasted into the chat; summaries for long chats; Obsidian's Markdown, Bases and Canvas
   skills, contributed by [yhyfhgs](https://github.com/yhyfhgs).
@@ -250,7 +253,7 @@ AlphainZ and Beaver, whose code it shares.
 - [AlphainZ](https://github.com/Alphainfix/AlphainZ): the model layer, the chat and the model settings.
 - [Beaver](https://github.com/jlegewie/beaver-zotero), by Joscha Legewie: the plugin AlphainZ is based on.
 - Orbit Comments: the comments feature, its anchors, journal, interface and styles (MIT; its notice is kept in
-  `plugin/src/comments/anchor.ts` and in the released `styles.css`).
+  `plugin/src/comments/anchor.ts` and in the released `main.js` and `styles.css`).
 - [Obsidian skills](https://github.com/obsidianmd/obsidian-skills), by Steph Ango: the Markdown, Bases and Canvas
   skills in `plugin/skills/` (MIT; their licence is kept there).
 

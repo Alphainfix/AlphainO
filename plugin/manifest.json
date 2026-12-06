@@ -1,7 +1,7 @@
 {
   "id": "alphaino",
   "name": "AlphainO",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "minAppVersion": "1.11.4",
   "description": "A research assistant in the sidebar, running on your own model and API key.",
   "author": "Alphainfix",

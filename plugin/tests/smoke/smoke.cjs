@@ -53,7 +53,7 @@ class Component {
     addChild(child) { this._children.push(child); if (this._loaded) child.load(); return child; }
     removeChild(child) { const at = this._children.indexOf(child); if (at >= 0) this._children.splice(at, 1); child.unload(); return child; }
     register(cleanup) { this._cleanups.push(cleanup); }
-    registerEvent() {} registerDomEvent() {} registerInterval(id) { return id; }
+    registerEvent() {} registerDomEvent() {} registerInterval(id) { this._cleanups.push(() => w.clearInterval(id)); return id; }
 }
 // Menus record their items, so a check can choose one by its title.
 const menus = [];
@@ -76,6 +76,7 @@ const obsidian = {
     },
     Component,
     Keymap: { isModEvent: () => false },
+    Platform: { isDesktop: true, isDesktopApp: true, isMobile: false, isMacOS: true, isWin: false, isLinux: false },
     Notice: class { constructor(m) { calls.push(['notice', m]); } },
     TFolder: class {},
     TFile: class {},
@@ -99,6 +100,7 @@ const obsidian = {
         addSeparator() { return this; } showAtMouseEvent() {} showAtPosition() {} hide() {}
     },
     Scope: class { constructor() {} register() {} unregister() {} },
+    EditorSuggest: class { constructor(app) { this.app = app; this.context = null; } close() {} },
     MarkdownRenderChild: class extends Component { constructor(containerEl) { super(); this.containerEl = containerEl; } },
     editorInfoField: { name: 'editorInfoField' },
     prepareFuzzySearch: (q) => (text) => (text.toLowerCase().includes(q.toLowerCase()) ? { score: 1, matches: [] } : null),
@@ -115,6 +117,7 @@ const obsidian = {
         registerEvent() {}
         registerHoverLinkSource() {}
         registerEditorExtension(ext) { calls.push(['editorExtension', !!ext]); }
+        registerEditorSuggest(suggest) { calls.push(['editorSuggest', !!suggest]); globalThis.__editorSuggests = [...(globalThis.__editorSuggests || []), suggest]; }
         registerMarkdownPostProcessor() {}
         registerDomEvent() {}
         registerObsidianProtocolHandler(action, handler) { calls.push(['protocol', action]); globalThis.__protocol = handler; }
@@ -154,6 +157,18 @@ const obsidian = {
             sliderEl.type = 'range';
             const slider = { sliderEl, setLimits(min, max, step) { sliderEl.min = String(min); sliderEl.max = String(max); sliderEl.step = String(step); return slider; }, setValue(v) { sliderEl.value = String(v); return slider; }, setDynamicTooltip() { return slider; }, onChange(f) { sliderEl.addEventListener('input', () => f(Number(sliderEl.value))); return slider; }, setDisabled() { return slider; } };
             callback(slider);
+            return this;
+        }
+        addExtraButton(callback) {
+            const extraSettingsEl = this.controlEl.createDiv({ cls: 'clickable-icon extra-setting-button' });
+            const button = { extraSettingsEl, setIcon(v) { extraSettingsEl.dataset.icon = v; return button; }, setTooltip(v) { extraSettingsEl.setAttribute('aria-label', v); return button; }, onClick(f) { extraSettingsEl.addEventListener('click', f); return button; }, setDisabled() { return button; } };
+            callback(button);
+            return this;
+        }
+        addDropdown(callback) {
+            const selectEl = this.controlEl.createEl('select');
+            const dropdown = { selectEl, addOption(value, label) { const option = selectEl.createEl('option'); option.value = value; option.textContent = label; return dropdown; }, setValue(v) { selectEl.value = v; return dropdown; }, getValue() { return selectEl.value; }, onChange(f) { selectEl.addEventListener('change', () => f(selectEl.value)); return dropdown; }, setDisabled(v) { selectEl.disabled = Boolean(v); return dropdown; } };
+            callback(dropdown);
             return this;
         }
         addButton(callback) {
@@ -308,7 +323,35 @@ const zoteroServer = http.createServer((req, res) => {
     });
 });
 
+// An agent's inbox (wechat-clawbot's protocol, /plugins/clawbot/inbox): keeps what it is given, answers with its state.
+const inboxCalls = [];
+const inboxItems = new Map();
+const inboxServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+        const url = new URL(req.url, 'http://inbox');
+        inboxCalls.push({ method: req.method, path: url.pathname, ids: url.searchParams.get('ids'), auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
+        res.setHeader('content-type', 'application/json');
+        if (req.headers.authorization !== 'Bearer smoke-token') {
+            res.statusCode = 401;
+            return res.end(JSON.stringify({ ok: false, error: 'token' }));
+        }
+        if (req.method === 'POST') {
+            const post = JSON.parse(body);
+            const item = inboxItems.get(post.id) ?? { id: post.id, state: 'submitted', updatedAt: new Date().toISOString() };
+            if (post.cancel) item.state = 'canceled';
+            inboxItems.set(post.id, item);
+            return res.end(JSON.stringify({ ok: true, item }));
+        }
+        const ids = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean);
+        res.end(JSON.stringify({ ok: true, items: ids.map((id) => inboxItems.get(id) ?? { id, state: 'unknown' }) }));
+    });
+});
+
 (async () => {
+    await new Promise((r) => inboxServer.listen(0, '127.0.0.1', r));
+    const inboxPort = inboxServer.address().port;
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     const port = server.address().port;
     await new Promise((r) => zoteroServer.listen(0, '127.0.0.1', r));
@@ -344,7 +387,7 @@ const zoteroServer = http.createServer((req, res) => {
             },
         },
         workspace: { on: () => ({}), trigger() {}, onLayoutReady: (cb) => cb(), getActiveFile: () => bees, getLastOpenFiles: () => ['Biology/Flowers.md'], offref() {}, getMostRecentLeaf: () => null, rootSplit: {}, getActiveViewOfType: () => null, getLeavesOfType: () => [], getRightLeaf: () => (rightLeaves ? { setViewState: async (state) => void placed.push(state) } : null), revealLeaf: async () => {} },
-        secretStorage: { getSecret: () => null },
+        secretStorage: { secrets: new Map(), getSecret(name) { return this.secrets.get(name) ?? null; }, setSecret(name, value) { if (value) this.secrets.set(name, value); else this.secrets.delete(name); } },
         loadLocalStorage: (key) => (localStore.has(key) ? localStore.get(key) : null),
         saveLocalStorage: (key, value) => (value === null ? localStore.delete(key) : localStore.set(key, value)),
     };
@@ -430,6 +473,22 @@ const zoteroServer = http.createServer((req, res) => {
     await new Promise((r) => setTimeout(r, 200));
     check('the rail has a mark for each question', root.querySelectorAll('.conversation-rail-mark').length === 2);
     check('the chip went with the newer answer', !root.querySelector('.alphaino-suggestion'));
+    // An answer's Copy button, through the clipboard of the window the chat is in; one that refuses (a window without
+    // focus) is said, not silent (owner, 12-05).
+    {
+        const copyButton = root.querySelector('.alphaino-run-footer button[aria-label="Copy"]');
+        const copied = [];
+        Object.defineProperty(w.navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { copied.push(text); } } });
+        copyButton?.click();
+        await new Promise((r) => setTimeout(r, 20));
+        check('chat: an answer’s Copy button puts the answer on the clipboard', String(copied.at(-1) ?? '').includes('Bees eat **nectar** and pollen.'));
+        const saidBefore = calls.filter((c) => c[0] === 'notice').length;
+        Object.defineProperty(w.navigator, 'clipboard', { configurable: true, value: { writeText: async () => { throw new w.DOMException('Document is not focused.', 'NotAllowedError'); } } });
+        copyButton?.click();
+        await new Promise((r) => setTimeout(r, 20));
+        check('chat: a Copy the clipboard refuses says so', calls.filter((c) => c[0] === 'notice').slice(saidBefore).some((c) => String(c[1]) === 'Could not copy.'));
+        delete w.navigator.clipboard;
+    }
     // selection chat: a passage asked about lands in the composer and goes to the model with its source.
     const noteText = Array.from({ length: 11 }, (_, i) => `Line ${i + 1} about bees.`).join('\n') + '\nBees dance to say\nwhere the flowers are.\nMore after.';
     const lineStart = (line) => noteText.split('\n').slice(0, line).reduce((n, l) => n + l.length + 1, 0);
@@ -946,7 +1005,12 @@ const zoteroServer = http.createServer((req, res) => {
         check('comments: one Orbit event file under Agent/.alphaino/comments/<month>/', eventFiles.length === 1 && /comments\/\d{4}-\d{2}\/[0-9a-f-]{36}\.json$/.test(eventFiles[0]));
         const filterButtons = [...commentsView.contentEl.querySelectorAll('.alphaino-comments-filter [role="radio"]')];
         check('comments: Unresolved / Resolved / All, with the one that is on marked', filterButtons.length === 3 && filterButtons[0].getAttribute('aria-checked') === 'true' && filterButtons[0].classList.contains('is-active'));
-        check('comments: a comment row offers Like, Dislike, Reply, Edit, Mark as resolved and More actions', ['Like', 'Dislike', 'Reply', 'Edit', 'Mark as resolved', 'More actions'].every((label) => !!action(first.root.id, label)));
+        check('comments: a comment row offers Like, Dislike, Reply, Edit and More actions', ['Like', 'Dislike', 'Reply', 'Edit', 'More actions'].every((label) => !!action(first.root.id, label)) && !action(first.root.id, 'Mark as resolved'));
+        // Under the thread: Reply and Resolve side by side; no composer is built until one is asked for.
+        const foot = card(first.root.id)?.querySelector('.alphaino-discussion-foot');
+        const footLabels = [...(foot?.querySelectorAll('button') ?? [])].filter((b) => !b.hidden).map((b) => b.textContent);
+        check('comments: Reply and Resolve sit side by side under the thread', JSON.stringify(footLabels) === JSON.stringify(['Reply', 'Resolve']));
+        check('comments: no composer is built until Reply asks for one', !card(first.root.id)?.querySelector('.alphaino-discussion-live'));
         // Edit (the owner's request): the pencil swaps the text for a composer holding it; Save comment writes it.
         action(first.root.id, 'Edit').click();
         await commentPause(40);
@@ -976,6 +1040,46 @@ const zoteroServer = http.createServer((req, res) => {
         action(first.root.id, 'Like')?.click();
         await commentPause(60);
         check('comments: Like leaves a pill with its count', plugin.comments.reactions(first.root.id, 'user').own === 'like' && (rowOf(first.root.id)?.querySelector('.alphaino-discussion-reaction')?.textContent ?? '').includes('1'));
+        // Resolve from under the thread; the All filter keeps it on screen, where it offers Reopen.
+        filterButtons[2]?.click();
+        await commentPause(40);
+        card(first.root.id)?.querySelector('.alphaino-discussion-resolve')?.click();
+        await commentPause(80);
+        const reopen = card(first.root.id)?.querySelector('.alphaino-discussion-resolve');
+        check('comments: Resolve under the thread resolves it, and offers Reopen in its place', plugin.comments.record(first.root.id)?.resolved === true && reopen?.textContent === 'Reopen' && !!card(first.root.id)?.querySelector('.alphaino-discussion-start')?.hidden);
+        reopen?.click();
+        await commentPause(80);
+        check('comments: Reopen opens it again', plugin.comments.record(first.root.id)?.resolved === false);
+        // Unresolved: resolving a thread takes it out of the list at once (it was kept while focused before 12-03).
+        filterButtons[0]?.click();
+        await commentPause(40);
+        card(first.root.id)?.querySelector('.alphaino-discussion-resolve')?.click();
+        await commentPause(80);
+        check('comments: under Unresolved, Resolve takes the thread out of the list', plugin.comments.record(first.root.id)?.resolved === true && !card(first.root.id));
+        await plugin.comments.setResolved({ actor: 'user', threadId: first.root.id, resolved: false });
+        filterButtons[2]?.click();
+        await commentPause(80);
+        // Five comments: the first three show, top down; the other two fold under them.
+        for (const text of ['Third', 'Fourth', 'Fifth']) await plugin.comments.reply({ actor: 'alphaino', threadId: first.root.id, text });
+        await commentPause(80);
+        const shownRows = [...(card(first.root.id)?.querySelectorAll('.alphaino-discussion-comment') ?? [])].filter((row) => !row.hidden).map((row) => row.textContent);
+        const foldLink = card(first.root.id)?.querySelector('.alphaino-discussion-fold');
+        check('comments: a long thread shows its first three comments and folds the rest under them', shownRows.length === 3 && shownRows[0].includes('Karl von Frisch') && shownRows[2].includes('Third') && foldLink?.textContent === 'Show 2 more replies' && !foldLink.hidden);
+        // obsidian://alphaino?comment=<id> (an agent's board): the thread's note at its passage, the comment flashed.
+        if (globalThis.__protocol) {
+            const revealed = [];
+            const reveal = plugin.commentsUI.reveal;
+            plugin.commentsUI.reveal = async (threadId, commentId = '') => void revealed.push([threadId, commentId]);
+            const replyId = plugin.comments.thread(first.root.id)?.replies[1]?.id;
+            globalThis.__protocol({ action: 'alphaino', comment: replyId });
+            globalThis.__protocol({ action: 'alphaino', comment: first.root.id });
+            globalThis.__protocol({ action: 'alphaino', comment: 'not-a-comment' });
+            await commentPause(40);
+            plugin.commentsUI.reveal = reveal;
+            check('comments: a link to a comment opens its thread (a reply by its thread), and nothing for a malformed id', JSON.stringify(revealed) === JSON.stringify([[first.root.id, replyId], [first.root.id, '']]) && !!replyId);
+        }
+        filterButtons[0]?.click();
+        await commentPause(40);
         const anchor2 = plugin.anchorFor('Biology/Bees.md', noteText, 0, 4);
         const second = await plugin.comments.addThread({ actor: 'user', anchor: anchor2, text: 'A second comment' });
         const reply = await plugin.comments.reply({ actor: 'alphaino', threadId: second.root.id, text: 'A reply to delete' });
@@ -996,6 +1100,61 @@ const zoteroServer = http.createServer((req, res) => {
         rowOf(reply.id)?.querySelector('.alphaino-discussion-undo')?.click();
         await commentPause(80);
         check('comments: Undo brings the reply back', plugin.comments.record(reply.id)?.deleted === false && (rowOf(reply.id)?.textContent ?? '').includes('A reply to delete'));
+        // A comment's text can be selected and copied (owner, 12-04): ⋯ → Copy takes the comment as written; a right-click
+        // on text selected in the thread offers Copy (nothing without a selection); the sheet lets the text be selected.
+        {
+            const copied = [];
+            Object.defineProperty(w.navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { copied.push(text); } } });
+            const choseCopy = chooseFrom(reply.id, 'Copy');
+            await commentPause(20);
+            check('comments: ⋯ → Copy puts the whole comment on the clipboard, as written', choseCopy && copied.at(-1) === 'A reply to delete');
+            // A clipboard that refuses (a window without focus): said, not silent.
+            const saidBefore = calls.filter((c) => c[0] === 'notice').length;
+            Object.defineProperty(w.navigator, 'clipboard', { configurable: true, value: { writeText: async () => { throw new w.DOMException('Document is not focused.', 'NotAllowedError'); } } });
+            chooseFrom(reply.id, 'Copy');
+            await commentPause(20);
+            const saidNow = calls.filter((c) => c[0] === 'notice').slice(saidBefore).map((c) => String(c[1]));
+            check('comments: a Copy the clipboard refuses says so', saidNow.includes('Could not copy.'));
+            Object.defineProperty(w.navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { copied.push(text); } } });
+            const textEl = rowOf(reply.id)?.querySelector('.alphaino-discussion-text');
+            const rightClick = () => {
+                menus.length = 0;
+                const event = new w.MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+                textEl?.dispatchEvent(event);
+                return { event, menu: menus.pop() };
+            };
+            const selection = w.document.getSelection();
+            selection.removeAllRanges();
+            const bare = rightClick();
+            const walker = w.document.createTreeWalker(textEl ?? w.document.body, w.NodeFilter.SHOW_TEXT);
+            let words = walker.nextNode();
+            while (words && !words.data.includes('reply')) words = walker.nextNode();
+            const selectReply = () => {
+                if (!words) return;
+                const range = w.document.createRange();
+                range.setStart(words, words.data.indexOf('reply'));
+                range.setEnd(words, words.data.indexOf('reply') + 'reply'.length);
+                selection.removeAllRanges();
+                selection.addRange(range);
+            };
+            selectReply();
+            const picked = rightClick();
+            picked.menu?.items.find((entry) => entry.title === 'Copy')?.run?.();
+            await commentPause(20);
+            check('comments: right-click on text selected in a comment offers Copy, which copies just the selection; nothing without one',
+                !!words && !bare.menu && !bare.event.defaultPrevented && picked.event.defaultPrevented && copied.at(-1) === 'reply');
+            // In-note comments sit inside the note's editor (its scroller): only the thread's own editors keep their menu.
+            const outer = textEl?.closest('.alphaino-comments-card');
+            outer?.classList.add('cm-editor');
+            selectReply();
+            const inNote = rightClick();
+            outer?.classList.remove('cm-editor');
+            selection.removeAllRanges();
+            check('comments: a thread inside the note’s editor (in-note comments) still offers Copy on a selection',
+                !!outer && inNote.event.defaultPrevented && (inNote.menu?.items ?? []).some((entry) => entry.title === 'Copy'));
+            const sheet = require('node:fs').readFileSync(require('node:path').join(path.dirname(process.argv[2]), 'styles.css'), 'utf8');
+            check('comments: the sheet lets a comment’s text be selected (Obsidian turns selection off on its interface)', /\.alphaino-discussion-text\s*\{[^}]*user-select:\s*text/.test(sheet));
+        }
         // Delete permanently asks inline first, then a receipt hides the whole thread; Undo removes the receipt.
         chooseFrom(second.root.id, 'Delete permanently');
         await commentPause(60);
@@ -1010,6 +1169,38 @@ const zoteroServer = http.createServer((req, res) => {
         ghostUndo?.click();
         await commentPause(100);
         check('comments: Undo removes the receipt and the thread is back', !!plugin.comments.thread(second.root.id) && [...files.keys()].filter((f) => f.startsWith('Agent/.alphaino/comments/purged/')).length === 0);
+        // Asking an agent with @ (Settings → Agents): the comment goes to its inbox at once; the row shows where it is.
+        const agentHost = plugin.agentSettingsHost();
+        agentHost.saveAgents([{ login: 'helper', name: 'Helper Bot', url: `127.0.0.1:${inboxPort}`, enabled: true }]);
+        agentHost.setAgentToken('helper', 'smoke-token');
+        const asked = await plugin.comments.addThread({ actor: 'user', anchor, text: '@helper what does the angle mean?' });
+        for (let i = 0; i < 100 && !inboxCalls.some((c) => c.method === 'POST'); i += 1) await commentPause(20);
+        const post = inboxCalls.find((c) => c.method === 'POST');
+        check('agents: a comment with @ goes to the agent’s inbox at once, with its token and the thread to answer in', post?.path === '/plugins/clawbot/inbox' && post.auth === 'Bearer smoke-token' && post.body?.id === asked.root.id && post.body?.agent === 'helper' && post.body?.reply?.kind === 'alphaino-comment' && post.body?.reply?.thread === asked.root.id && post.body?.context?.note === 'Biology/Bees.md' && post.body?.device === 'mac');
+        await commentPause(60);
+        const agentChip = rowOf(asked.root.id)?.querySelector('.alphaino-discussion-agent');
+        check('agents: the comment’s row says the agent has it queued', agentChip?.textContent === 'Helper Bot: Queued' && agentChip.dataset.tone === 'gray' && (agentChip.getAttribute('aria-label') ?? '').startsWith('In Helper Bot’s queue'));
+        const notAsked = inboxCalls.length;
+        await plugin.comments.addThread({ actor: 'alphaino', anchor, text: '@helper written by the chat' });
+        await commentPause(100);
+        check('agents: a comment AlphainO writes is never sent', inboxCalls.length === notAsked);
+        // The @ menu in a comment box: typing @ lists the agents; Enter puts the name in.
+        action(asked.root.id, 'Reply').click();
+        await commentPause(40);
+        const askBox = card(asked.root.id)?.querySelector('.alphaino-discussion-editor textarea');
+        askBox?.focus();
+        if (askBox) {
+            askBox.value = 'Also ask @he';
+            askBox.setSelectionRange(askBox.value.length, askBox.value.length);
+            askBox.dispatchEvent(new w.Event('input', { bubbles: true }));
+        }
+        await commentPause(20);
+        const mentionMenu = w.document.querySelector('.alphaino-mention-menu');
+        check('agents: typing @ in a comment box lists the agents that can be asked', !!mentionMenu && mentionMenu.parentElement === w.document.body && mentionMenu.getAttribute('role') === 'listbox' && (mentionMenu.querySelector('.alphaino-mention-item.is-selected')?.textContent ?? '') === 'Helper Bot@helper');
+        askBox?.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        await commentPause(20);
+        check('agents: Enter puts the agent’s name in, sends nothing yet, and closes the menu', askBox?.value === 'Also ask @helper ' && !w.document.querySelector('.alphaino-mention-menu') && plugin.comments.thread(asked.root.id)?.replies.length === 0);
+        askBox?.blur();
         if (process.env.DUMP_COMMENTS) require('node:fs').writeFileSync(process.env.DUMP_COMMENTS, commentsView.contentEl.outerHTML);
         if (process.env.DUMP_COMMENTS_PEEK) {
             // The pointer on the rail: the card previews the nearest thread (no layout here, so the first).
@@ -1051,11 +1242,78 @@ const zoteroServer = http.createServer((req, res) => {
         check('settings: choosing 6 exchanges and unticking the trim set their prefs', pickedSix && plugin.prefs.get('contextPruneOldToolDetail') === false);
         plugin.prefs.set('contextCompactionAfterRuns', 10);
         plugin.prefs.set('contextPruneOldToolDetail', true);
+        // Agents: who can be asked with @, kept on this computer; Check asks the inbox whether it takes the token.
+        const settingRow = (name) => [...tab.containerEl.querySelectorAll('.setting-item')].find((row) => row.querySelector('.setting-item-name')?.textContent === name);
+        const agentsHeading = settingRow('Agents');
+        const addressBox = settingRow('Inbox address')?.querySelector('input');
+        const tokenBox = settingRow('Token')?.querySelector('input');
+        check('settings: Agents lists the agent with its name, address and a saved token', !!agentsHeading?.classList.contains('setting-item-heading') && !!settingRow('Helper Bot')?.classList.contains('alphaino-agent-head') && settingRow('Name after @')?.querySelector('input')?.value === 'helper' && addressBox?.value === `127.0.0.1:${inboxPort}` && tokenBox?.type === 'password' && tokenBox.value === '' && tokenBox.placeholder === 'Saved');
+        // Asking with @ in a note's text: on by default, this computer's choice (local storage), with the @ menu registered for notes.
+        const bodyToggle = settingRow('Ask with @ in notes')?.querySelector('.checkbox-container');
+        const onAtFirst = bodyToggle?.classList.contains('is-enabled') === true && !localStore.has('alphaino-body-asks');
+        bodyToggle?.click();
+        const bodyOff = localStore.get('alphaino-body-asks') === false;
+        bodyToggle?.click();
+        check('settings: Ask with @ in notes is on by default and kept on this computer', onAtFirst && bodyOff && !localStore.has('alphaino-body-asks') && (globalThis.__editorSuggests || []).length === 1);
+        const before = inboxCalls.length;
+        settingRow('Connection')?.querySelector('button')?.click();
+        for (let i = 0; i < 100 && settingRow('Connection')?.querySelector('.setting-item-description')?.textContent === 'Checking…'; i += 1) await new Promise((r) => setTimeout(r, 20));
+        const checkCall = inboxCalls[before];
+        check('settings: Check looks the token up at the inbox without sending anything', settingRow('Connection')?.querySelector('.setting-item-description')?.textContent === 'Connected: the inbox takes this token.' && checkCall?.method === 'GET' && checkCall.ids === 'alphaino-check' && !inboxCalls.slice(before).some((c) => c.method === 'POST'));
+        // Way: Connects to AlphainO shows the address the agent adds to its MCP servers instead of the inbox rows.
+        const pickWay = async (value) => {
+            const select = settingRow('Way')?.querySelector('select');
+            if (!select) return;
+            select.value = value;
+            select.dispatchEvent(new w.Event('change', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 50));
+        };
+        await pickWay('connect');
+        const connectRow = settingRow('Address for the agent');
+        const connectText = connectRow?.querySelector('.setting-item-description')?.textContent ?? '';
+        check('settings: Way → Connects to AlphainO replaces the inbox rows with the address for the agent', !!connectRow && !settingRow('Inbox address') && plugin.agentSettingsHost().agents()[0]?.mode === 'connect' && (plugin.mcpEnabled() ? connectText.includes('/alphaino/mcp?agent=helper') : connectText.startsWith('Turn on the MCP server first')));
+        await pickWay('push');
+        check('settings: back to Sends to its inbox, the inbox rows return', !!settingRow('Inbox address') && plugin.agentSettingsHost().agents()[0]?.mode === 'push');
+        // The owner's way in (12-03): a new agent named claude while it still sends (refused, and said why), then
+        // Connects to AlphainO: it stays, takes the name and shows the address. It used to vanish on the redraw.
+        const lastRow = (name) => [...tab.containerEl.querySelectorAll('.setting-item')].filter((row) => row.querySelector('.setting-item-name')?.textContent === name).pop();
+        const typeInto = (input, value) => {
+            if (!input) return;
+            input.value = value;
+            input.dispatchEvent(new w.Event('input', { bubbles: true }));
+        };
+        const addAgent = async () => {
+            [...tab.containerEl.querySelectorAll('button')].find((button) => button.textContent === 'Add an agent')?.click();
+            await new Promise((r) => setTimeout(r, 30));
+        };
+        const pickLastWay = async (value) => {
+            const select = lastRow('Way')?.querySelector('select');
+            if (!select) return;
+            select.value = value;
+            select.dispatchEvent(new w.Event('change', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 50));
+        };
+        await addAgent();
+        typeInto(lastRow('Display name')?.querySelector('input'), 'Claude');
+        typeInto(lastRow('Name after @')?.querySelector('input'), 'claude');
+        const refusedWhy = lastRow('Name after @')?.querySelector('.setting-item-description')?.textContent ?? '';
+        await pickLastWay('connect');
+        const savedClaude = plugin.agentSettingsHost().agents().find((agent) => agent.login === 'claude');
+        check('settings: a new agent named claude stays once switched to Connects to AlphainO, saved under that name, and was told why first', refusedWhy.includes('Connects to AlphainO') && savedClaude?.mode === 'connect' && savedClaude?.name === 'Claude' && !!settingRow('Claude') && lastRow('Name after @')?.querySelector('input')?.value === 'claude' && !!lastRow('Address for the agent'));
+        // A new agent switched to connecting before it has a name stays on screen too, asking for the name.
+        await addAgent();
+        await pickLastWay('connect');
+        check('settings: a new agent switched to Connects to AlphainO before it has a name stays, asking for the name', !!settingRow('New agent') && lastRow('Address for the agent')?.querySelector('.setting-item-description')?.textContent === 'Enter the name after @ first.');
         if (process.env.DUMP_SETTINGS) require('node:fs').writeFileSync(process.env.DUMP_SETTINGS, tab.containerEl.outerHTML);
         tab.hide();
     }
     await (reopened ?? view).onClose();
+    // As Obsidian unloads a plugin: what it registered goes first (newest first), then onunload.
+    for (const cleanup of plugin._cleanups.splice(0).reverse()) {
+        try { cleanup(); } catch {}
+    }
     await plugin.onunload();
     server.close();
     zoteroServer.close();
-})().catch((error) => { console.error('SMOKE ERROR', error); process.exitCode = 1; server.close(); zoteroServer.close(); });
+    inboxServer.close();
+})().catch((error) => { console.error('SMOKE ERROR', error); process.exitCode = 1; server.close(); zoteroServer.close(); inboxServer.close(); });

@@ -7,6 +7,7 @@
  * `tests/mcpReadOnly.test.ts` fails when a tool AlphainO can offer is on neither list.
  */
 import { COMMENT_WRITE_TOOLS } from '../comments/tools';
+import { REQUEST_READ_TOOLS, REQUEST_WRITE_TOOLS } from '../agents/requestTools';
 
 export const MCP_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
     'search_vault_fulltext',
@@ -25,17 +26,19 @@ export const MCP_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
     'get_comments',
     'find_comments',
     'edit_status',
+    // An agent that connects under its name (Settings → Agents) also gets its requests.
+    ...REQUEST_READ_TOOLS,
 ]);
 
 /** The tools that change the vault: marked as writing, so Claude asks before each one. */
-export const MCP_WRITE_TOOLS: ReadonlySet<string> = new Set([...COMMENT_WRITE_TOOLS, 'create_note', 'edit_note']);
+export const MCP_WRITE_TOOLS: ReadonlySet<string> = new Set([...COMMENT_WRITE_TOOLS, ...REQUEST_WRITE_TOOLS, 'create_note', 'edit_note']);
 
 /**
  * The writing tools that only add (MCP's `destructiveHint: false`): a new note, and comments, which are kept as new
  * event files and never overwrite one. Every other writing tool can replace or remove text (`edit_note`), and so does
  * a tool on neither list, as MCP assumes for a tool that does not say.
  */
-export const MCP_ADDITIVE_TOOLS: ReadonlySet<string> = new Set([...COMMENT_WRITE_TOOLS, 'create_note']);
+export const MCP_ADDITIVE_TOOLS: ReadonlySet<string> = new Set([...COMMENT_WRITE_TOOLS, ...REQUEST_WRITE_TOOLS, 'create_note']);
 
 /** Whether a tool only reads: only when it is on the read list. */
 export function isReadOnlyTool(name: string): boolean {

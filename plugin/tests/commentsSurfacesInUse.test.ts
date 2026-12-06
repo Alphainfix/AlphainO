@@ -115,7 +115,7 @@ import { captureAnchor, type CommentAnchor } from '../src/comments/anchor';
 import { CommentsController } from '../src/comments/controller';
 import { barsOf, liveSectionInfo, piecesOf, readingPostProcessor, readingThreadsAt, type ReadingMarks, type ReadingPiece } from '../src/comments/reading';
 import { CommentStore } from '../src/comments/store';
-import { renderDiscussion } from '../src/comments/ui/discussion';
+import { CLAMP_LINES, clampCut, renderDiscussion } from '../src/comments/ui/discussion';
 import { renderDraftComposer } from '../src/comments/ui/draft';
 import { readingRail, type MarginCapture, type MarginHost } from '../src/comments/ui/margin';
 import { liveMarkdown } from '../src/comments/ui/render';
@@ -652,6 +652,8 @@ describe('Escape while an input method composes (Chinese, Japanese…)', () => {
         expect(rail.activate(thread.root.id)).toBe(true);
         const card = rail.cards.get(thread.root.id);
         expect(card?.expanded).toBe(true);
+        // The composer is built when Reply opens it.
+        (card?.el.querySelector('.alphaino-discussion-start') as HTMLButtonElement).click();
         imeEscape(win, card?.el.querySelector('textarea') as HTMLTextAreaElement);
         expect(card?.expanded).toBe(true);
         const used = new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
@@ -933,5 +935,245 @@ describe('the underline bars in Reading view', () => {
             { from: 6, to: 9, marks: [mark('b:user', 0)] },
         ];
         expect(barsOf(pieces, segments)).toEqual([bar('a', 10, 140, 120), bar('b', 250, 350, 169)]);
+    });
+});
+
+describe('a thread read from the top', () => {
+    async function thread(texts: string[]) {
+        const { dom, doc, win } = page('<div id="slot"></div>');
+        const store = newStore();
+        const first = await store.addThread({ actor: 'user', anchor: passage('Note.md', NOTE, 'brown fox'), text: texts[0] });
+        const replies = [];
+        for (const text of texts.slice(1)) replies.push(await store.reply({ actor: 'claude', threadId: first.root.id, text }));
+        const host = { app: { workspace: { containerEl: doc.body } }, store, actor: 'user', drafts: new Map(), canWrite: () => true, pathOf: () => 'Note.md' } as never;
+        const owner = new Component();
+        owner.load();
+        restores.push(() => owner.unload());
+        const view = renderDiscussion(doc.getElementById('slot') as HTMLElement, { host, owner, threadId: first.root.id, initiallyOpen: true, collapsed: true, peek: 3, foldStyle: 'link' });
+        restores.push(() => view());
+        const shown = () => Array.from(view.root.querySelectorAll<HTMLElement>('.alphaino-discussion-comment')).filter((row) => !row.hidden).map((row) => row.dataset.commentId);
+        const ids = [first.root.id, ...replies.map((reply) => reply.id)];
+        return { dom, doc, win, store, view, shown, ids, fold: view.root.querySelector('.alphaino-discussion-fold') as HTMLButtonElement };
+    }
+
+    it('shows the first three comments and folds the later ones under them', async () => {
+        const v = await thread(['First', 'Second', 'Third', 'Fourth', 'Fifth']);
+        expect(v.shown()).toEqual(v.ids.slice(0, 3));
+        expect(v.fold.hidden).toBe(false);
+        expect(v.fold.textContent).toBe('Show 2 more replies');
+        // Under the comments it continues.
+        expect(v.view.root.querySelector('.alphaino-discussion-thread')?.nextElementSibling).toBe(v.fold);
+        v.fold.click();
+        expect(v.shown()).toEqual(v.ids);
+        expect(v.fold.textContent).toBe('Show less');
+        v.fold.click();
+        expect(v.shown()).toEqual(v.ids.slice(0, 3));
+    });
+
+    it('shows three comments whole, with nothing to unfold', async () => {
+        const v = await thread(['First', 'Second', 'Third']);
+        expect(v.shown()).toEqual(v.ids);
+        expect(v.fold.hidden).toBe(true);
+    });
+
+    it('unfolds to show a later comment asked for', async () => {
+        const v = await thread(['First', 'Second', 'Third', 'Fourth', 'Fifth']);
+        v.view.focus(v.ids[4]);
+        expect(v.shown()).toEqual(v.ids);
+    });
+
+    it('puts Resolve beside Reply under the thread, not on each comment', async () => {
+        const v = await thread(['First', 'Second']);
+        const foot = v.view.root.querySelector('.alphaino-discussion-foot') as HTMLElement;
+        const reply = foot.querySelector('.alphaino-discussion-start') as HTMLButtonElement;
+        const resolve = foot.querySelector('.alphaino-discussion-resolve') as HTMLButtonElement;
+        expect([foot.hidden, reply.hidden, resolve.hidden]).toEqual([false, false, false]);
+        expect(resolve.textContent).toBe('Resolve');
+        expect(resolve.getAttribute('aria-label')).toBe('Mark as resolved');
+        expect(v.view.root.querySelector('.alphaino-discussion-actions button[aria-label="Mark as resolved"]')).toBe(null);
+        resolve.click();
+        await wait(20);
+        expect(v.store.record(v.ids[0])?.resolved).toBe(true);
+        expect(resolve.textContent).toBe('Reopen');
+        expect(reply.hidden).toBe(true);
+        resolve.click();
+        await wait(20);
+        expect(v.store.record(v.ids[0])?.resolved).toBe(false);
+        expect([reply.hidden, resolve.textContent]).toEqual([false, 'Resolve']);
+    });
+
+    it('builds the composer only when Reply opens it', async () => {
+        const v = await thread(['First', 'Second']);
+        expect(v.view.root.querySelectorAll('.alphaino-discussion-live').length).toBe(0);
+        expect(v.view.editing).toBe(false);
+        (v.view.root.querySelector('.alphaino-discussion-start') as HTMLButtonElement).click();
+        expect(v.view.root.querySelectorAll('.alphaino-discussion-live').length).toBe(1);
+        // Writing hides Reply and Resolve; Cancel brings them back, with the same composer.
+        expect((v.view.root.querySelector('.alphaino-discussion-foot') as HTMLElement).hidden).toBe(true);
+        (v.view.root.querySelector('.alphaino-discussion-cancel') as HTMLButtonElement).click();
+        expect((v.view.root.querySelector('.alphaino-discussion-foot') as HTMLElement).hidden).toBe(false);
+        (v.view.root.querySelector('.alphaino-discussion-start') as HTMLButtonElement).click();
+        expect(v.view.root.querySelectorAll('.alphaino-discussion-live').length).toBe(1);
+    });
+
+    it('cuts a comment longer than six lines between its sixth and seventh line, and Show more shows it whole', async () => {
+        const v = await thread(['LONG', 'short']);
+        const proto = v.win.HTMLElement.prototype as unknown as Record<string, unknown>;
+        const rect = (top: number, bottom: number) => ({ left: 0, right: 200, top, bottom, width: 200, height: bottom - top, x: 0, y: top });
+        const textOf = (el: Element) => el.closest('.alphaino-discussion-text');
+        proto.getBoundingClientRect = function (this: HTMLElement) {
+            return textOf(this) === this ? rect(100, 300) : rect(0, 0);
+        };
+        proto.getClientRects = function (this: HTMLElement) {
+            return textOf(this) === this ? [rect(100, 300)] : [];
+        };
+        // LONG wraps to ten lines 20 px apart; short is one line.
+        (v.win.Range.prototype as unknown as Record<string, unknown>).getClientRects = function (this: Range) {
+            const text = this.startContainer.nodeValue ?? '';
+            const lines = text === 'LONG' ? 10 : 1;
+            return Array.from({ length: lines }, (_, i) => rect(102 + 20 * i, 117 + 20 * i));
+        };
+        v.view.refresh();
+        await wait(80);
+        const textFor = (id: string) => v.view.root.querySelector(`[data-comment-id="${id}"] .alphaino-discussion-text`) as HTMLElement;
+        const moreFor = (id: string) => v.view.root.querySelector(`[data-comment-id="${id}"] .alphaino-discussion-more-text`) as HTMLButtonElement;
+        // Line 6 ends at 217, line 7 starts at 222: cut at 219.5, 120 px below the top of the text.
+        expect(textFor(v.ids[0]).style.maxHeight).toBe('120px');
+        expect(textFor(v.ids[0]).classList.contains('alphaino-ui-clamp')).toBe(true);
+        expect([moreFor(v.ids[0]).hidden, moreFor(v.ids[0]).textContent]).toEqual([false, 'Show more']);
+        expect([textFor(v.ids[1]).style.maxHeight, moreFor(v.ids[1]).hidden]).toEqual(['', true]);
+        moreFor(v.ids[0]).click();
+        expect(textFor(v.ids[0]).style.maxHeight).toBe('');
+        expect(moreFor(v.ids[0]).textContent).toBe('Show less');
+    });
+});
+
+describe('where a long comment is cut', () => {
+    type Piece = [number, number];
+    /** A text element at top 100, its line height 20 px, with each text node's line boxes from `pieces` (by text). */
+    function laidOut(html: string, pieces: Record<string, Piece[]>, boxes: Record<string, Piece> = {}) {
+        const { doc } = page(`<div id="text" style="line-height: 20px">${html}</div>`);
+        const text = doc.getElementById('text') as HTMLElement;
+        const rect = ([top, bottom]: Piece) => ({ left: 0, right: 200, top, bottom, width: 200, height: bottom - top, x: 0, y: top });
+        text.getBoundingClientRect = () => rect([100, 400]) as DOMRect;
+        text.getClientRects = () => [rect([100, 400])] as unknown as DOMRectList;
+        Object.defineProperty(text, 'offsetHeight', { value: 300 });
+        for (const [id, box] of Object.entries(boxes)) (doc.getElementById(id) as HTMLElement).getBoundingClientRect = () => rect(box) as DOMRect;
+        let current: Node | null = null;
+        doc.createRange = () =>
+            ({
+                selectNodeContents(node: Node) {
+                    current = node;
+                },
+                getClientRects: () => (pieces[(current?.nodeValue ?? '').trim()] ?? []).map(rect),
+                detach() {},
+            }) as unknown as Range;
+        return text;
+    }
+    const lines = (count: number, from = 102): Piece[] => Array.from({ length: count }, (_, i) => [from + 20 * i, from + 15 + 20 * i] as Piece);
+
+    it('keeps six lines whole and cuts the seventh away', () => {
+        expect(CLAMP_LINES).toBe(6);
+        expect(clampCut(laidOut('<p>a</p>', { a: lines(6) }))).toBe(null);
+        expect(clampCut(laidOut('<p>a</p>', { a: lines(7) }))).toBe(120);
+    });
+
+    it('counts pieces of one line as one (a word in code, a link)', () => {
+        const html = '<p>a<code>b</code></p>';
+        const a = lines(6);
+        const b = a.map(([top, bottom]) => [top - 1, bottom + 1] as Piece);
+        expect(clampCut(laidOut(html, { a, b }))).toBe(null);
+        expect(clampCut(laidOut(html, { a: lines(7), b: lines(7).map(([top, bottom]) => [top - 1, bottom + 1] as Piece) }))).toBe(120);
+    });
+
+    it('takes a formula as its box and never reads the hidden copy of its text', () => {
+        // The assistive copy would add lines of its own if it were read.
+        const html = '<p>a <mjx-container id="math"><mjx-math>x</mjx-math><mjx-assistive-mml>hidden</mjx-assistive-mml></mjx-container></p>';
+        expect(clampCut(laidOut(html, { a: lines(6), x: lines(1, 500), hidden: lines(3, 600) }, { math: [101, 118] }))).toBe(null);
+    });
+
+    it('counts a tall picture as the lines it covers', () => {
+        // One line, a picture five lines tall, one more line: seven; the cut falls under the picture.
+        const html = '<p>a</p><p><img id="picture"></p><p>c</p>';
+        expect(clampCut(laidOut(html, { a: [[102, 117]], c: [[222, 237]] }, { picture: [120, 220] }))).toBe(121);
+    });
+
+    it('says nothing about a comment that is not laid out (its thread closed)', () => {
+        const text = laidOut('<p>a</p>', { a: lines(8) });
+        text.getClientRects = () => [] as unknown as DOMRectList;
+        expect(clampCut(text)).toBe(undefined);
+    });
+});
+
+describe('text selected in an in-note comment, to copy it', () => {
+    /** A Reading view's margin, folding by itself (the default), with one thread expanded. */
+    async function expandedNote() {
+        const { win, doc } = page('<div class="view-content"><div class="markdown-preview-view" id="scroller"><div class="markdown-preview-sizer"><div><p>Hello brown fox world.</p></div></div></div></div>');
+        const store = newStore();
+        const thread = await store.addThread({ actor: 'claude', anchor: passage('Note.md', NOTE, 'brown fox'), text: 'A fox in the passage?' });
+        const file = noteFile('Note.md');
+        const { controller } = controllerFor(doc, store, { margin: true, settings: { marginAutoFold: true }, files: new Map([['Note.md', file]]) });
+        (controller as unknown as { snapshots: Map<string, unknown> }).snapshots.set('Note.md', { raw: NOTE, text: NOTE, file });
+        const view = Object.assign(new (MarkdownView as unknown as new () => object)(), { file, previewMode: { rerender() {} } });
+        const rail = readingRail(controller as unknown as MarginHost, view as unknown as MarkdownView, doc.getElementById('scroller') as HTMLElement);
+        rail.sync();
+        rail.mode = 'wide';
+        expect(rail.activate(thread.root.id)).toBe(true);
+        const card = rail.cards.get(thread.root.id);
+        if (!card) throw new Error('no card');
+        expect(card.expanded).toBe(true);
+        await wait(10); // The comment's Markdown is drawn a moment later.
+        const text = card.thread.querySelector('.alphaino-discussion-text');
+        if (!text) throw new Error('no comment text');
+        const selection = doc.getSelection() as Selection;
+        const range = doc.createRange();
+        range.selectNodeContents(text);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        expect(selection.toString()).toContain('A fox in the passage?');
+        return { win, doc, store, thread, rail, card, text, selection };
+    }
+
+    it('keeps the margin open while the selection is in it, and folds it once the selection is gone', async () => {
+        const { rail, card, selection } = await expandedNote();
+        const tryFold = () => (rail as unknown as { tryFold(): void }).tryFold();
+        // The pointer left a while ago (the fold timer runs out), or a click lands in the note's text.
+        tryFold();
+        rail.textClick();
+        expect(rail.isFolded).toBe(false);
+        expect(card.expanded).toBe(true);
+        expect(selection.toString()).toContain('A fox in the passage?');
+        // Folding from the keyboard is asked for: it still folds.
+        expect(rail.fold()).toBe(true);
+        expect(rail.isFolded).toBe(true);
+        rail.unfold();
+        selection.removeAllRanges();
+        tryFold();
+        expect(rail.isFolded).toBe(true);
+        expect(card.expanded).toBe(false);
+    });
+
+    it('does not draw the thread again under the selection: a reply arriving waits until the selection goes', async () => {
+        const { win, doc, store, thread, card, text, selection } = await expandedNote();
+        await store.reply({ actor: 'user', threadId: thread.root.id, text: 'Yes, a quick one.' });
+        await wait(10);
+        expect(card.thread.textContent).not.toContain('Yes, a quick one.');
+        expect(text.isConnected).toBe(true);
+        expect(selection.toString()).toContain('A fox in the passage?');
+        // A click elsewhere: the selection goes, and the thread catches up.
+        selection.removeAllRanges();
+        doc.dispatchEvent(new win.Event('selectionchange'));
+        await wait(10);
+        expect(card.thread.textContent).toContain('Yes, a quick one.');
+    });
+
+    it('lets the selection go when a button in the thread is pressed, so what the button changes shows at once', async () => {
+        const { card, selection } = await expandedNote();
+        const like = card.thread.querySelector('button.alphaino-comment-reaction');
+        expect(like?.getAttribute('aria-label')).toBe('Like');
+        (like as HTMLButtonElement).click();
+        await wait(20);
+        expect(selection.isCollapsed).toBe(true);
+        expect(card.thread.querySelector('.alphaino-discussion-reaction.is-own')).not.toBe(null);
     });
 });

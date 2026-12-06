@@ -167,6 +167,7 @@ npm run smoke        # 在模拟的 Obsidian 里接一个假的模型服务，�
 
 ## 更新记录
 
+- **0.0.3**（2026-12-05）：在评论或正文里用 @ 请 agent 做事，发到它的收件箱，或由它连入 AlphainO 的 MCP 服务来取；长讨论和长评论会折叠；评论文字可以选中复制；可以用链接打开某条评论。
 - **0.0.2**（2026-12-02）：评论可以编辑、加表情回应、删除；权限（只读、手动、完全访问）；把文件拖进或粘贴进对话；长对话摘要；Obsidian 的 Markdown、Bases、Canvas 技能（[yhyfhgs](https://github.com/yhyfhgs) 贡献）。
 - **0.0.1**（2026-11-26）：第一版。
 
@@ -178,7 +179,7 @@ AlphainO 是自由软件，和它共用代码的 AlphainZ、Beaver 一样，使�
 
 - [AlphainZ](https://github.com/Alphainfix/AlphainZ)：模型层、对话界面和模型设置。
 - [Beaver](https://github.com/jlegewie/beaver-zotero)，Joscha Legewie：AlphainZ 所基于的插件。
-- Orbit Comments：评论功能，包括锚点、日志、界面和样式（MIT 许可，版权声明保留在 `plugin/src/comments/anchor.ts`，也在发布的 `styles.css` 里）。
+- Orbit Comments：评论功能，包括锚点、日志、界面和样式（MIT 许可，版权声明保留在 `plugin/src/comments/anchor.ts`，也在发布的 `main.js` 和 `styles.css` 里）。
 - [Obsidian skills](https://github.com/obsidianmd/obsidian-skills)，Steph Ango：`plugin/skills/` 里的 Markdown、Bases 和 Canvas 技能（MIT 许可，许可证保留在那个文件夹里）。
 
 对比表来源：[Copilot](https://github.com/logancyang/obsidian-copilot)、[Claudian](https://github.com/YishenTu/claudian)、[Smart Connections](https://github.com/brianpetro/obsidian-smart-connections) 和 [smartconnections.app](https://smartconnections.app)、[YOLO](https://github.com/Lapis0x0/obsidian-yolo)；下载量来自 Obsidian 的 [community-plugin-stats.json](https://github.com/obsidianmd/obsidian-releases)。

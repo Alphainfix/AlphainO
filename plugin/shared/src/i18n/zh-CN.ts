@@ -3647,6 +3647,8 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "已应用",
   "Rejected":
     "已拒绝",
+  "Replaced by a later proposal":
+    "已被后来的提议替换",
   "Undone":
     "已撤销",
   "Edited":

@@ -34,7 +34,8 @@ vi.mock('obsidian', async () => {
             if (!this.loaded) return undefined;
             this.loaded = false;
             for (const child of this.children.splice(0)) child.unload();
-            for (const cleanup of this.cleanups.splice(0)) cleanup();
+            // Newest first, as Obsidian runs them.
+            while (this.cleanups.length) this.cleanups.pop()?.();
             return this.onunload?.();
         }
         addChild<T extends Component>(child: T): T {
@@ -85,6 +86,10 @@ vi.mock('obsidian', async () => {
             stand.registered.push(type);
             stand.views[type] = make;
             this.app.workspace.viewRegistered?.(type);
+            // As Obsidian 1.15: turned off in Settings, the plugin's tabs are taken away.
+            this.register(() => {
+                if ((this as unknown as { _userDisabled?: boolean })._userDisabled) this.app.workspace.detachLeavesOfType?.(type);
+            });
         }
         addRibbonIcon(): HTMLElement {
             return document.createElement('div');
@@ -92,6 +97,7 @@ vi.mock('obsidian', async () => {
         addSettingTab(): void {}
         registerHoverLinkSource(): void {}
         registerEditorExtension(): void {}
+        registerEditorSuggest(): void {}
         registerMarkdownPostProcessor(): void {}
         registerObsidianProtocolHandler(): void {}
     }
@@ -167,6 +173,10 @@ vi.mock('obsidian', async () => {
         TFolder,
         Notice: class {},
         Menu: class {},
+        EditorSuggest: class {
+            context: unknown = null;
+            constructor(readonly app: unknown) {}
+        },
         Scope: class {
             register(): void {}
             unregister(): void {}
@@ -342,6 +352,9 @@ function fakeWorkspace() {
             if (group.children.some((one) => one.type === type)) rebuilding.add(type);
         },
         getLeavesOfType: (type: string) => (rebuilding.has(type) ? [] : group.children.filter((one) => one.type === type)),
+        detachLeavesOfType(type: string) {
+            group.children = group.children.filter((one) => one.type !== type);
+        },
         getRightLeaf() {
             const made = leaf('empty');
             group.children.push(made);
@@ -482,7 +495,7 @@ describe('Claude’s tools over MCP', () => {
     it('reaches the comments: the store exists before the comment tools are made', async () => {
         const { app, plugin } = await load({ data: { dataFolder: '.alphaino', permissions: { level: 'full_access', rules: {} } } });
         writeFileSync(path.join(app.vault.adapter.getBasePath(), 'Bees.md'), 'Bees make honey from nectar.\n');
-        const tools = plugin.mcpTools();
+        const tools = plugin.mcpTools('')!;
         const context = { toolCallId: 'mcp-1' };
         const added = (await tools.dispatch('add_comment', { note_id: 'Bees', quote: 'make honey', text: 'Which bees?' }, context)) as Record<string, unknown>;
         expect(added.error).toBeUndefined();
@@ -492,6 +505,45 @@ describe('Claude’s tools over MCP', () => {
         expect(tools.destructive?.('edit_note')).toBe(true);
         expect(tools.destructive?.('add_comment')).toBe(false);
         expect(tools.destructive?.('read_note')).toBe(false);
+    });
+
+    it('an agent that connects under its name answers its requests, signed with its name', async () => {
+        const { app, plugin } = await load({ data: { dataFolder: '.alphaino', permissions: { level: 'full_access', rules: {} } } });
+        writeFileSync(path.join(app.vault.adapter.getBasePath(), 'Bees.md'), 'Bees make honey from nectar.\n');
+        const context = { toolCallId: 'mcp-1' };
+        // Not set up here: no tools at all (the server answers 404).
+        expect(plugin.mcpTools('helper')).toBeNull();
+        plugin.agentSettingsHost().saveAgents([
+            { login: 'helper', name: 'Helper Bot', url: '', enabled: true, mode: 'connect' },
+            { login: 'sender', name: 'Sender', url: 'http://127.0.0.1:9', enabled: true, mode: 'push' },
+        ]);
+        // A name AlphainO sends to is not one that connects.
+        expect(plugin.mcpTools('sender')).toBeNull();
+        const tools = plugin.mcpTools('helper')!;
+        const names = tools.schemas.map((schema) => schema.name);
+        expect(names).toEqual(expect.arrayContaining(['list_requests', 'update_request', 'answer_request', 'get_comments']));
+        // Claude, connecting with no name, has no requests.
+        expect(plugin.mcpTools('')!.schemas.map((schema) => schema.name)).not.toContain('list_requests');
+        const added = (await plugin.mcpTools('')!.dispatch('add_comment', { note_id: 'Bees', quote: 'make honey', text: 'Which bees?' }, context)) as { thread_id: string };
+        await plugin.comments.reply({ actor: 'user', threadId: added.thread_id, text: '@helper is this right?' });
+        const listed = (await tools.dispatch('list_requests', {}, context)) as { total: number; requests: Array<{ request_id: string; quote?: string; request: string }> };
+        expect(listed.total).toBe(1);
+        expect(listed.requests[0]).toMatchObject({ quote: 'make honey', request: '@helper is this right?' });
+        const id = listed.requests[0].request_id;
+        expect(await tools.dispatch('update_request', { request_id: id, state: 'working' }, context)).toMatchObject({ ok: true, state: 'working' });
+        expect(plugin.comments.request(id, 'helper')?.state).toBe('working');
+        const answered = (await tools.dispatch('answer_request', { request_id: id, text: 'Yes: honey bees.' }, context)) as { comment_id: string };
+        expect(plugin.comments.record(answered.comment_id)).toMatchObject({ owner: 'helper', parentId: id, text: 'Yes: honey bees.' });
+        expect(plugin.comments.request(id, 'helper')).toMatchObject({ state: 'completed', by: 'helper', device: expect.any(String) });
+        expect(((await tools.dispatch('list_requests', {}, context)) as { total: number }).total).toBe(0);
+        // A comment it was not asked in (Claude's) is not its request.
+        expect(await tools.dispatch('update_request', { request_id: added.thread_id, state: 'working' }, context)).toMatchObject({ error: expect.stringContaining('No such request') });
+        // Read only leaves its writing tools out too.
+        plugin.settings.permissions.level = 'read_only';
+        const readOnly = plugin.mcpTools('helper')!.schemas.map((schema) => schema.name);
+        expect(readOnly).toContain('list_requests');
+        expect(readOnly).not.toContain('answer_request');
+        expect(readOnly).not.toContain('update_request');
     });
 });
 
@@ -508,7 +560,7 @@ describe('settings synced from the other computer', () => {
         expect(plugin.commentsUI.settings.margin).toBe(true);
         expect(heard).toEqual(['read_only']);
         // Read only reaches the MCP tools at once.
-        expect(plugin.mcpTools().schemas.map((schema) => schema.name)).not.toContain('edit_note');
+        expect(plugin.mcpTools('')!.schemas.map((schema) => schema.name)).not.toContain('edit_note');
     });
 
     it('keep the level chosen here when an older AlphainO saved the file without permissions, also after a restart', async () => {
@@ -554,6 +606,33 @@ describe('the sidebar tabs', () => {
         expect(stand.registered).toEqual(expect.arrayContaining([VIEW_TYPE_COMMENTS, VIEW_TYPE_CHAT]));
         expect(app.workspace.created).toEqual([]);
         expect(app.workspace.group.children.map((leaf) => leaf.type)).toEqual([VIEW_TYPE_COMMENTS, VIEW_TYPE_CHAT]);
+    });
+
+    it('come back where they were when the plugin is turned off and on again, except one the user closed', async () => {
+        const app = fakeApp(path.join(root, `vault-${(vaults += 1)}`));
+        const types = () => app.workspace.group.children.map((leaf) => leaf.type);
+        const settle = () => new Promise((resolve) => window.setTimeout(resolve, 10));
+        /** Turned off in Settings: Obsidian marks it so and unloads it, which takes its tabs away. */
+        const turnOff = async (plugin: AlphainOPluginType) => {
+            (plugin as unknown as { _userDisabled: boolean })._userDisabled = true;
+            running.splice(running.indexOf(plugin), 1);
+            await lifecycle(plugin).unload();
+        };
+        const first = await load({ app, data: { dataFolder: '.alphaino' }, ready: true });
+        await settle();
+        expect(types()).toEqual([VIEW_TYPE_COMMENTS, VIEW_TYPE_CHAT]);
+        await turnOff(first.plugin);
+        expect(types()).toEqual([]);
+        const second = await load({ app, data: stored(first.plugin).data, ready: true });
+        await settle();
+        expect(types()).toEqual([VIEW_TYPE_COMMENTS, VIEW_TYPE_CHAT]);
+        expect(app.loadLocalStorage('alphaino-tabs-to-restore')).toBe(null);
+        // The user closes the comments; off and on again, only the chat comes back.
+        app.workspace.getLeavesOfType(VIEW_TYPE_COMMENTS)[0].detach();
+        await turnOff(second.plugin);
+        await load({ app, data: stored(second.plugin).data, ready: true });
+        await settle();
+        expect(types()).toEqual([VIEW_TYPE_CHAT]);
     });
 
     it('are placed once on a computer whose layout has none', async () => {

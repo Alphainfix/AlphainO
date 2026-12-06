@@ -254,11 +254,25 @@ export function personHue(actor: string): number {
     return HUES[actor] ?? hashHue(actor);
 }
 
+let agentName: ((login: string) => string | null) | null = null;
+
+/** Names of the agents set up here (Settings → Agents), for the replies they write. */
+export function setAgentNameSource(next: ((login: string) => string | null) | null): void {
+    agentName = next;
+}
+
 /** An author's name as the interface shows it. */
 export function personLabel(actor: string): string {
     if (actor === 'user') return t('You');
     if (actor === 'alphaino') return 'AlphainO';
     if (actor === 'claude') return 'Claude';
+    let named: string | null = null;
+    try {
+        named = actor && agentName ? agentName(actor) : null;
+    } catch {
+        named = null;
+    }
+    if (named) return named;
     return actor ? `@${actor}` : t('Unknown');
 }
 

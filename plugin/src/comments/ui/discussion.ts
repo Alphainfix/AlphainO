@@ -4,10 +4,17 @@
  * line, the text, reactions and actions), replies indented one avatar column
  * per level up to two levels, deeper ones naming the comment they answer.
  *
- * Each comment shows its author's avatar and name, the time, "Edited", and up
- * to about six lines of text with Show more; pointing at it (or keyboard focus)
- * shows Like, Dislike, Reply, Edit, Mark as resolved and More actions (⋯:
- * Delete, Delete permanently). Delete needs no confirmation: for about 8 s the
+ * A thread reads from the top: folded, its first comments show (three in the
+ * sidebar) and the rest wait under "Show N more replies". Each comment shows
+ * its author's avatar and name, the time, "Edited", and its first six lines
+ * with Show more; pointing at it (or keyboard focus) shows Like, Dislike,
+ * Reply, Edit and More actions (⋯: Copy, Delete, Delete permanently). Its
+ * text can be selected and copied (Mod+C, or right-click → Copy, as in the
+ * chat); ⋯ → Copy takes the whole comment as written. Reply and
+ * Resolve (Reopen) sit side by side under the thread. The composer is
+ * Obsidian's own editor, built only when it is first shown: building one for
+ * every thread on screen was most of the time a long comment list took to
+ * draw. Delete needs no confirmation: for about 8 s the
  * row says Deleted · Undo, then a comment that still has replies stays as a
  * muted "This comment was deleted" placeholder and one without disappears.
  * Delete permanently asks inline first and hides the comment with its replies
@@ -23,15 +30,16 @@
  * see anchor.ts for the full notice.
  */
 import { Component, Menu, Scope } from 'obsidian';
+import { copyText } from '../../clipboard';
 import { t } from '../../i18n';
 import { UNDO_MS, recentDeletion, wasEdited, type CommentRecord, type ReactionValue } from '../journal';
 import { createLiveEditor, type LiveEditor } from './liveEditor';
 import { liveMarkdown } from './render';
+import { agentChips, onAgentStatus } from './agentStatus';
 import { excerpt, flashElement, icon, iconButton, kitButton, language, named, node, personHue, personLabel, relativeTime, renderPerson, setButtonLabel, submitShortcut, textButton, timeNode } from './dom';
 import type { CommentsHost, DiscussionDraft } from './types';
 
 const MAX_DEPTH = 2;
-const REPLY_PEEK = 2;
 export type FoldStyle = 'summary' | 'link' | 'none';
 const FOLD_STYLES: FoldStyle[] = ['summary', 'link', 'none'];
 
@@ -42,9 +50,9 @@ export interface DiscussionOptions {
     initiallyOpen?: boolean;
     /** Keep the composer open (a host that has nothing else to offer). */
     showComposer?: boolean;
-    /** false: never fold to the latest comments. */
+    /** false: start unfolded (the thread can still fold, unless `foldStyle` is 'none'). */
     collapsed?: boolean;
-    /** How many of the latest comments a folded thread shows. */
+    /** How many comments, from the top, a folded thread shows. */
     peek?: number;
     foldStyle?: FoldStyle;
     placeholder?: string;
@@ -162,6 +170,94 @@ interface Entry {
     kind: RowKind;
 }
 
+/** A comment longer than this many lines shows only these, with Show more. */
+export const CLAMP_LINES = 6;
+/** Drawn as one box when lines are counted: math, pictures and media (what is inside them is not lines of text). */
+const BOXED = 'mjx-container, .katex, math, svg, img, video, iframe, canvas, .math-block';
+
+interface ClampPlan {
+    open: boolean;
+    /** px from the top of the text where it is cut; null: short enough to show whole; undefined: not laid out. */
+    cut: number | null | undefined;
+}
+
+/**
+ * Where to cut a rendered comment so it shows its first `lines` lines: halfway between the bottom of the last
+ * line shown and the top of the next, so no line is cut through. Lines are read from the layout: pieces of
+ * text, and boxes (math, pictures) on the same visual line, merge when they overlap by at least half the smaller
+ * one; a box more than two lines tall counts as as many lines as it is tall. Only reads layout.
+ */
+export function clampCut(text: HTMLElement, lines = CLAMP_LINES): number | null | undefined {
+    if (!text.isConnected || !text.getClientRects().length) return undefined;
+    const doc = text.ownerDocument;
+    const frame = text.getBoundingClientRect();
+    let lineHeight = Number.NaN;
+    try {
+        const style = doc.defaultView?.getComputedStyle(text);
+        lineHeight = parseFloat(style?.lineHeight ?? '');
+        if (!Number.isFinite(lineHeight)) lineHeight = parseFloat(style?.fontSize ?? '') * 1.5;
+    } catch {
+        // Counted from the pieces alone.
+    }
+    const rows: Array<{ top: number; bottom: number }> = [];
+    const add = (top: number, bottom: number) => {
+        // Never more than a few lines are kept (counting stops past the cut), so each piece can look at all of them.
+        for (let i = rows.length - 1; i >= 0; i -= 1) {
+            const row = rows[i];
+            const overlap = Math.min(row.bottom, bottom) - Math.max(row.top, top);
+            if (overlap >= Math.min(row.bottom - row.top, bottom - top) / 2) {
+                row.top = Math.min(row.top, top);
+                row.bottom = Math.max(row.bottom, bottom);
+                return;
+            }
+        }
+        let at = rows.length;
+        while (at > 0 && rows[at - 1].top > top) at -= 1;
+        rows.splice(at, 0, { top, bottom });
+    };
+    const addBox = (top: number, bottom: number) => {
+        const height = bottom - top;
+        if (!(lineHeight > 0) || height <= lineHeight * 2) {
+            add(top, bottom);
+            return;
+        }
+        const count = Math.round(height / lineHeight);
+        for (let i = 0; i < count; i += 1) add(top + (height * i) / count, top + (height * (i + 1)) / count);
+    };
+    // Enough lines to know where the last one shown ends and the next begins.
+    const enough = () => rows.length > lines + 1;
+    const range = doc.createRange();
+    const collect = (parent: Node): boolean => {
+        for (let child = parent.firstChild; child; child = child.nextSibling) {
+            if (child.nodeType === 3) {
+                if (!child.nodeValue?.trim()) continue;
+                range.selectNodeContents(child);
+                for (const rect of Array.from(range.getClientRects())) {
+                    if (rect.width > 0 && rect.height > 0) add(rect.top, rect.bottom);
+                    if (enough()) break;
+                }
+            } else if (child.nodeType === 1) {
+                const el = child as Element;
+                if (el.matches(BOXED)) {
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0) addBox(rect.top, rect.bottom);
+                } else if (collect(el)) {
+                    return true;
+                }
+            }
+            if (enough()) return true;
+        }
+        return false;
+    };
+    collect(text);
+    range.detach?.();
+    if (rows.length <= lines) return null;
+    // A host that scales the panel (an opening popover) scales the rects too; max-height is in layout pixels.
+    const scale = text.offsetHeight > 0 && frame.height > 0 ? frame.height / text.offsetHeight : 1;
+    const cut = ((rows[lines - 1].bottom + rows[lines].top) / 2 - frame.top) / (scale || 1);
+    return cut > 0 ? Math.ceil(cut) : null;
+}
+
 export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions): DiscussionHandle {
     const { host, owner, threadId } = options;
     const { store, actor } = host;
@@ -187,6 +283,8 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
     let editForm: HTMLElement | null = null;
     let editError: HTMLElement | null = null;
     let pendingRebuild = false;
+    // A rebuild put off for text selected in the thread waits for the selection to go (selectionchange).
+    let awaitingSelection = false;
     let focusWanted = false;
     let lastEditor: LiveEditor | null = null;
     let watching = false;
@@ -216,12 +314,22 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
     fold.type = 'button';
     fold.hidden = true;
     const thread = node(body, 'div', 'alphaino-discussion-thread');
+    // A conversation reads from the top, so "Show N more" sits under the comments it continues;
+    // the summary style stays a header line above them.
+    if (foldStyle !== 'summary') body.insertBefore(fold, thread.nextSibling);
     const empty = node(body, 'p', 'alphaino-discussion-empty', 'No comments yet.');
     empty.hidden = true;
-    const start = node(body, 'button', 'alphaino-ui-btn mod-quiet mod-small alphaino-discussion-start');
+    // Reply and Resolve sit side by side under the thread, where they are easy to reach.
+    const footerRow = node(body, 'div', 'alphaino-discussion-foot');
+    const start = node(footerRow, 'button', 'alphaino-ui-btn mod-quiet mod-small alphaino-discussion-start');
     start.type = 'button';
     icon(node(start, 'span', 'alphaino-discussion-start-icon'), 'message-square-plus');
     const startLabel = node(start, 'span', '');
+    const resolveButton = node(footerRow, 'button', 'alphaino-ui-btn mod-quiet mod-small alphaino-discussion-resolve');
+    resolveButton.type = 'button';
+    resolveButton.hidden = true;
+    const resolveIcon = node(resolveButton, 'span', 'alphaino-discussion-resolve-icon');
+    const resolveLabel = node(resolveButton, 'span', '');
     const slot = node(body, 'div', 'alphaino-discussion-compose-slot');
     // The composer is a row of the same grid: the writer's avatar, then everything else in the body column.
     const editorBox = node(slot, 'div', 'alphaino-discussion-editor');
@@ -237,19 +345,38 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
 
     const sourcePath = () => host.pathOf(threadId);
     const markdown = (text: string, target: HTMLElement, renderOwner: Component) => liveMarkdown(host.app, renderOwner, target, sourcePath).update(text);
-    const composer = createLiveEditor(host.app, editorMain, {
-        owner: component,
-        value: draft.text || '',
-        sourcePath,
-        placeholder: options.placeholder || t('Comment… (Markdown and math supported)'),
-        className: 'alphaino-discussion-live',
-        onChange: (text) => {
-            draft.text = text;
-            updateComposer();
+    // The composer is Obsidian's own editor, which is costly to build: it is made the first time it is shown
+    // (Reply, a draft, a host that keeps it open), not for every thread on screen.
+    let composerEditor: LiveEditor | null = null;
+    function makeComposer(): LiveEditor {
+        if (composerEditor) return composerEditor;
+        composerEditor = createLiveEditor(host.app, editorMain, {
+            owner: component,
+            value: draft.text || '',
+            sourcePath,
+            placeholder: options.placeholder || t('Comment… (Markdown and math supported)'),
+            className: 'alphaino-discussion-live',
+            onChange: (text) => {
+                draft.text = text;
+                updateComposer();
+            },
+            onSubmit: () => submit(),
+            onEscape: () => cancelCompose(),
+        });
+        editorMain.insertBefore(composerEditor.el, footer);
+        return composerEditor;
+    }
+    /** The composer as the rest of the thread uses it: until it is made there is nothing to read, move or lay out. */
+    const composer = {
+        get composing(): boolean {
+            return Boolean(composerEditor?.composing);
         },
-        onSubmit: () => submit(),
-        onEscape: () => cancelCompose(),
-    });
+        getValue: (): string => (composerEditor ? composerEditor.getValue() : draft.text || ''),
+        setValue: (value: string): void => composerEditor?.setValue(value),
+        hasFocus: (): boolean => Boolean(composerEditor?.hasFocus()),
+        layout: (): void => composerEditor?.layout(),
+        focus: (): void => makeComposer().focus(),
+    };
     const footer = node(editorMain, 'div', 'alphaino-discussion-submit');
     node(footer, 'span', 'alphaino-discussion-hint').textContent = submitShortcut();
     const cancel = textButton(footer, 'Cancel', 'mod-quiet mod-small alphaino-discussion-cancel');
@@ -368,6 +495,24 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
         const editing = Boolean(editEditor) && (Boolean(editForm?.contains(active)) || Boolean(editEditor?.hasFocus()) || Boolean(editEditor?.composing));
         const confirming = Boolean(draft.confirm) && Boolean(confirmBox?.contains(active));
         return replying || editing || confirming;
+    }
+    /** Text selected in the thread, to copy it: rebuilding the rows would drop the selection too. */
+    function selectingInThread(): boolean {
+        const selection = doc.getSelection();
+        return Boolean(selection && !selection.isCollapsed && selection.rangeCount > 0 && selection.getRangeAt(0).intersectsNode(thread));
+    }
+    /** A click elsewhere ends a selection without moving the focus, so the put-off rebuild listens for the selection. */
+    function awaitSelection(on: boolean): void {
+        if (on === awaitingSelection) return;
+        awaitingSelection = on;
+        if (on) doc.addEventListener('selectionchange', selectionMoved);
+        else doc.removeEventListener('selectionchange', selectionMoved);
+    }
+    function selectionMoved(): void {
+        if (alive && pendingRebuild && selectingInThread()) return;
+        awaitSelection(false);
+        // A form in use still holds the rebuild; leaving it (focusout) brings it.
+        if (alive && pendingRebuild && !editingInThread()) refresh();
     }
 
     /** This view's edit form goes at once (the rows are not rebuilt while a form has the focus). */
@@ -570,43 +715,44 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
         releaseConfirm = escapeScope(host, box);
     }
 
-    /** Long comments clamp to about six lines, measured from the rendered height; Show more reveals the rest. */
-    function measure(text: HTMLElement, more: HTMLButtonElement, id: string): void {
-        if (!alive || !text.isConnected) return;
-        const open = (draft.unclamped ?? []).includes(id);
-        text.classList.add('alphaino-ui-clamp');
-        text.classList.toggle('is-expanded', open);
-        if (!open) {
-            let cap = Number.NaN;
-            try {
-                cap = parseFloat(doc.defaultView?.getComputedStyle(text).maxHeight ?? '');
-            } catch {
-                // No layout: never clamp.
-            }
-            const height = text.clientHeight || 0;
-            text.classList.toggle('alphaino-ui-clamp', Number.isFinite(cap) && height >= cap - 1 && (text.scrollHeight || 0) - height > 2);
-        }
-        more.hidden = !open && !text.classList.contains('alphaino-ui-clamp');
-        setButtonLabel(more, t(open ? 'Show less' : 'Show more'));
-        more.setAttribute('aria-expanded', String(open));
+    /**
+     * A comment longer than CLAMP_LINES lines shows its first CLAMP_LINES, cut between that line and the next;
+     * Show more reveals the rest. `measure` only reads (so every comment is measured in one layout), `applyClamp` only writes.
+     */
+    function measure(text: HTMLElement, id: string): ClampPlan | null {
+        if (!alive || !text.isConnected) return null;
+        return { open: (draft.unclamped ?? []).includes(id), cut: clampCut(text) };
+    }
+    function applyClamp(text: HTMLElement, more: HTMLButtonElement, plan: ClampPlan | null): void {
+        // Not laid out (a closed thread): keep what it had until it is measured again.
+        if (!plan || plan.cut === undefined) return;
+        const long = plan.cut !== null;
+        const clamped = long && !plan.open;
+        text.classList.toggle('alphaino-ui-clamp', clamped);
+        text.style.maxHeight = clamped ? `${plan.cut}px` : '';
+        more.hidden = !long;
+        setButtonLabel(more, t(plan.open ? 'Show less' : 'Show more'));
+        more.setAttribute('aria-expanded', String(plan.open));
     }
     function scheduleMeasure(): void {
         if (measureTimer !== null || !alive) return;
         measureTimer = window.setTimeout(() => {
             measureTimer = null;
-            for (const clamp of clamps) measure(...clamp);
+            if (!alive) return;
+            const plans = clamps.map(([text, , id]) => measure(text, id));
+            clamps.forEach(([text, more], index) => applyClamp(text, more, plans[index]));
         }, 30);
     }
     const ResizeObserverClass = doc.defaultView?.ResizeObserver;
     const resizes = ResizeObserverClass ? new ResizeObserverClass(() => scheduleMeasure()) : null;
 
     const isFolded = () => foldStyle !== 'none' && (draft.folded ?? foldedByDefault);
-    function renderFold(folded: boolean, order: Entry[]): void {
+    function renderFold(folded: boolean, order: Entry[], hiddenCount: number): void {
         fold.replaceChildren();
         fold.className = `alphaino-discussion-fold is-${foldStyle}`;
         fold.setAttribute('aria-expanded', String(!folded));
         if (foldStyle === 'link') {
-            fold.textContent = folded ? t('Show all {count} comments', { count: order.length }) : t('Show less');
+            fold.textContent = folded ? t(hiddenCount === 1 ? 'Show 1 more reply' : 'Show {count} more replies', { count: hiddenCount }) : t('Show less');
             return;
         }
         // The chevron sits in the avatar column; the summary starts where comment bodies start.
@@ -663,7 +809,7 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
             if (open.has(id)) open.delete(id);
             else open.add(id);
             draft.unclamped = [...open];
-            measure(el, more, id);
+            applyClamp(el, more, measure(el, id));
         });
         const renderOwner = new Component();
         component.addChild(renderOwner);
@@ -702,12 +848,13 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
             [...undo.keys()],
             sourcePath(),
             reactionState,
+            // Where each ask to an agent is (Settings → Agents): a new state redraws the row.
+            list.map((record) => agentChips(record).map((chip) => [chip.label, chip.tone, chip.tooltip])),
             writable,
             draft.editId,
             draft.confirm,
             busy,
             folded,
-            draft.replies ?? [],
             rowError,
             language(),
         ]);
@@ -715,11 +862,14 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
             placeComposer();
             return;
         }
-        if (editingInThread()) {
+        const selecting = selectingInThread();
+        if (selecting || editingInThread()) {
             pendingRebuild = true;
+            if (selecting) awaitSelection(true);
             return;
         }
         pendingRebuild = false;
+        awaitSelection(false);
         signature = next;
         if (thread.contains(editorBox)) moveNode(slot, editorBox);
         if (lastEditor && lastEditor === editEditor) lastEditor = null;
@@ -787,37 +937,19 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
         };
         walk(children.get('') ?? []);
         for (const record of all) if (!seen.has(record.id)) walk([record]);
-        // Folded: only the latest `peek` live comments stay visible, plus undo rows. A comment being answered,
-        // edited or confirmed for deletion is never hidden.
+        // A conversation reads from the top. Folded, its first `peek` live comments stay visible with whatever sits
+        // between them (placeholders, undo rows), and the rest fold under them behind one control. A comment being
+        // answered, edited or confirmed for deletion is never hidden.
         const live = order.filter((entry) => entry.kind === 'live');
         const pinned = new Set([draft.parentId, draft.editId, draft.confirm?.id].filter(Boolean) as string[]);
-        const latest = new Set(
-            live
-                .map((entry, index) => [entry, index] as [Entry, number])
-                .sort(([a, i], [b, j]) => b.record.createdAt.localeCompare(a.record.createdAt) || j - i)
-                .slice(0, peek)
-                .map(([entry]) => entry.record.id),
-        );
-        const foldable = foldStyle !== 'none' && live.length > Math.max(peek, 1);
-        const foldedNow = foldable && folded && order.every((entry) => !pinned.has(entry.record.id) || latest.has(entry.record.id));
-        // Unfolded: a root's replies beyond REPLY_PEEK fold behind one control; the first, the latest and undo rows stay.
-        const hiddenReplies = new Set<string>();
-        const moreAfter = new Map<string, { root: string; count: number }>();
-        for (let i = 0; i < order.length; ) {
-            let j = i + 1;
-            while (j < order.length && order[j].depth > 0) j += 1;
-            const replies = order.slice(i + 1, j);
-            const middle = replies.slice(1, -1).filter((entry) => entry.kind !== 'undo');
-            const rootId = order[i].record.id;
-            if (!foldedNow && replies.length > REPLY_PEEK && middle.length && !(draft.replies ?? []).includes(rootId) && !middle.some((entry) => pinned.has(entry.record.id))) {
-                for (const entry of middle) hiddenReplies.add(entry.record.id);
-                moreAfter.set(replies[0].record.id, { root: rootId, count: middle.length });
-            }
-            i = j;
-        }
+        const shownLive = Math.max(peek, 1);
+        const lastKept = live[shownLive - 1];
+        const kept = new Set(order.slice(0, lastKept ? order.indexOf(lastKept) + 1 : order.length).map((entry) => entry.record.id));
+        const foldable = foldStyle !== 'none' && live.length > shownLive;
+        const foldedNow = foldable && folded && order.every((entry) => !pinned.has(entry.record.id) || kept.has(entry.record.id));
         fold.hidden = !foldable;
         root.classList.toggle('is-folded', foldedNow);
-        if (foldable) renderFold(foldedNow, live);
+        if (foldable) renderFold(foldedNow, live, live.length - shownLive);
         // Live replies of a comment (the thread's first comment takes its whole thread): what a full deletion takes along.
         const liveReplies = (record: CommentRecord): number => {
             if (record.id === threadId) return list.filter((item) => item.id !== record.id && !item.deleted).length;
@@ -851,9 +983,7 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
             row.classList.toggle('is-undo', kind === 'undo');
             row.classList.toggle('is-resolved', !placeholderRow && !record.parentId && record.resolved);
             row.style.setProperty('--discussion-depth', String(Math.min(depth, MAX_DEPTH)));
-            const hidden = kind === 'undo' ? false : foldedNow ? !latest.has(record.id) : hiddenReplies.has(record.id);
-            row.hidden = hidden;
-            row.classList.toggle('is-peek', foldedNow && !hidden);
+            row.hidden = kind !== 'undo' && foldedNow && !kept.has(record.id);
             const avatar = node(row, 'div', 'alphaino-discussion-avatar');
             const main = node(row, 'div', 'alphaino-discussion-main');
             if (placeholderRow) {
@@ -899,6 +1029,13 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
                 if (!record.parentId && record.resolved) {
                     const chip = node(meta, 'span', 'alphaino-ui-chip alphaino-discussion-badge', 'Resolved');
                     chip.dataset.tone = 'green';
+                }
+                // An ask to an agent: where it is (sent, queued, answered…).
+                for (const agentChip of agentChips(record)) {
+                    const chip = node(meta, 'span', 'alphaino-ui-chip alphaino-discussion-badge alphaino-discussion-agent');
+                    chip.textContent = agentChip.label;
+                    chip.dataset.tone = agentChip.tone;
+                    chip.setAttribute('aria-label', agentChip.tooltip);
                 }
                 const tools = node(row, 'div', 'alphaino-discussion-actions');
                 const editing = own && draft.editId === record.id;
@@ -947,26 +1084,14 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
                     );
                     edit.disabled = busy || !writable;
                 }
-                if (!record.parentId) {
-                    const resolved = record.resolved;
-                    const resolve = iconButton(
-                        tools,
-                        resolved ? 'rotate-ccw' : 'check-circle-2',
-                        resolved ? 'Reopen' : 'Mark as resolved',
-                        () => {
-                            void write(async () => {
-                                await store.setResolved({ actor, threadId, resolved: !resolved });
-                            }, record.id);
-                        },
-                        'alphaino-discussion-action',
-                    );
-                    resolve.disabled = busy || !writable;
-                }
-                // ⋯: Ask AlphainO (on a thread's first comment), Delete (soft; replies stay under a placeholder) and,
+                // Resolve and Reopen live under the thread, beside Reply (the footer row).
+                // ⋯: Ask AlphainO (on a thread's first comment), Copy, Delete (soft; replies stay under a placeholder) and,
                 // on a thread's first comment or a comment with replies, Delete permanently (inline confirmation).
                 const replies = liveReplies(record);
                 const entries: Array<{ title: string; icon?: string; warning?: boolean; disabled?: boolean; action: () => void }> = [];
                 if (!record.parentId && host.askAbout) entries.push({ title: 'Ask AlphainO about this', icon: 'alphaino-panda', action: () => host.askAbout?.(threadId) });
+                // The whole comment as written (its Markdown); a selection is copied with Mod+C or right-click → Copy.
+                entries.push({ title: 'Copy', icon: 'copy', action: () => copyText(record.text, doc) });
                 if (mayDelete) {
                     entries.push({ title: 'Delete', icon: 'trash', disabled: busy || !writable, action: () => softDelete(record) });
                     if (!record.parentId || replies) entries.push({ title: 'Delete permanently', icon: 'trash-2', warning: true, disabled: busy || !writable, action: () => openConfirm(record) });
@@ -983,20 +1108,6 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
                 const failure = node(main, 'p', 'alphaino-discussion-error');
                 failure.textContent = rowError.message;
                 failure.setAttribute('role', 'alert');
-            }
-            if (!foldedNow && moreAfter.has(record.id)) {
-                const { root: rootId, count: hiddenCount } = moreAfter.get(record.id) as { root: string; count: number };
-                const more = kitButton(thread, {
-                    label: t('Show {count} more replies', { count: hiddenCount }),
-                    icon: 'corner-down-right',
-                    variant: 'link',
-                    size: 'small',
-                    onClick: () => {
-                        draft.replies = [...new Set([...(draft.replies ?? []), rootId])];
-                        refresh();
-                    },
-                });
-                more.classList.add('alphaino-discussion-replies');
             }
         }
         for (const id of [...bodies.keys()]) if (!usedBodies.has(id)) dropBody(id);
@@ -1058,8 +1169,18 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
         const resolved = resolvedTopic();
         const composing = writable && (Boolean(options.showComposer) || Boolean(draft.compose) || Boolean(draft.parentId));
         editorBox.hidden = !(composing || (hasDraft && !writable));
+        if (!editorBox.hidden) makeComposer();
         start.hidden = !editorBox.hidden || !writable || resolved;
         startLabel.textContent = t(hasDraft ? 'Continue your draft' : 'Reply');
+        // Resolve sits beside Reply (Reopen in its place once resolved), where it is always in reach.
+        resolveButton.hidden = !editorBox.hidden || !writable || !store.thread(threadId);
+        resolveButton.disabled = busy;
+        resolveButton.dataset.resolved = String(resolved);
+        resolveIcon.replaceChildren();
+        icon(resolveIcon, resolved ? 'rotate-ccw' : 'check-circle-2');
+        resolveLabel.textContent = t(resolved ? 'Reopen' : 'Resolve');
+        named(resolveButton, t(resolved ? 'Reopen' : 'Mark as resolved'));
+        footerRow.hidden = start.hidden && resolveButton.hidden;
         const gone = !store.thread(threadId);
         status.hidden = writable || (gone && !hasDraft);
         status.textContent = writable ? '' : t(hasDraft ? 'This thread is unavailable or read-only. Your draft is kept.' : 'Comments are read-only here.');
@@ -1126,17 +1247,7 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
     /** Shows one comment: unfolds what hides it, scrolls to it and flashes it; a comment that is gone flashes the thread. */
     function focusComment(id: string): boolean {
         if (!alive) return false;
-        const byId = new Map(records().map((record) => [record.id, record]));
-        const target = byId.get(id);
-        if (target) {
-            let origin = target;
-            for (const visitedIds = new Set<string>(); origin.parentId && byId.has(origin.parentId) && !visitedIds.has(origin.id); ) {
-                visitedIds.add(origin.id);
-                origin = byId.get(origin.parentId) as CommentRecord;
-            }
-            draft.folded = false;
-            draft.replies = [...new Set([...(draft.replies ?? []), origin.id])];
-        }
+        if (records().some((record) => record.id === id)) draft.folded = false;
         signature = '';
         setOpen(true);
         const row = articles.get(id);
@@ -1151,11 +1262,51 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
         setOpen(!expanded, { focus: true });
     });
     start.addEventListener('click', () => openComposer());
+    resolveButton.addEventListener('click', () => {
+        const resolved = resolvedTopic();
+        void write(async () => {
+            await store.setResolved({ actor, threadId, resolved: !resolved });
+        });
+    });
     fold.addEventListener('click', () => {
         draft.folded = !isFolded();
         signature = '';
         refresh();
     });
+
+    // Right-click on text selected in the thread: Copy, as in the chat (Obsidian's views get no menu of their own).
+    // The composer and the edit form are Obsidian's editor, with its own menu. Only the thread's own editors count:
+    // in-note comments sit in the note's editor (its scroller), whose menus give way to a handled event.
+    root.addEventListener('contextmenu', (event) => {
+        const target = event.target as Element | null;
+        if (event.defaultPrevented || !target?.closest) return;
+        const field = target.closest('.cm-editor, textarea, input, [contenteditable="true"]');
+        if (field && root.contains(field)) return;
+        const selection = doc.getSelection();
+        const range = selection && !selection.isCollapsed && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+        const text = range && range.intersectsNode(root) ? (selection?.toString() ?? '') : '';
+        if (!text.trim()) return;
+        event.preventDefault();
+        const menu = new Menu();
+        menu.addItem((item) =>
+            item
+                .setTitle(t('Copy'))
+                .setIcon('copy')
+                .onClick(() => copyText(text, doc)),
+        );
+        menu.showAtMouseEvent(event);
+    });
+    // A button pressed in the thread (Edit, Like, Show more…) means the user has moved on from text selected there: the
+    // selection goes, so what the button changes is drawn at once (Obsidian's buttons take no part in selecting, so a
+    // press alone keeps it). In the capture phase, ahead of the button's own handler.
+    root.addEventListener(
+        'click',
+        (event) => {
+            const control = (event.target as Element | null)?.closest?.('button, a, [role="button"], input, select, textarea');
+            if (control && root.contains(control) && selectingInThread()) doc.getSelection()?.removeAllRanges();
+        },
+        true,
+    );
 
     // Focus bookkeeping: an editor that had focus when its host re-rendered gets it back, unless the user moved on.
     const outside = (event: Event) => {
@@ -1171,7 +1322,7 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
         else doc.removeEventListener('pointerdown', outside, true);
     }
     root.addEventListener('focusin', (event) => {
-        const editor = [composer, editEditor].find((item) => item?.el.contains(event.target as Node));
+        const editor = [composerEditor, editEditor].find((item) => item?.el.contains(event.target as Node));
         if (editor) {
             focusWanted = true;
             lastEditor = editor;
@@ -1191,9 +1342,12 @@ export function renderDiscussion(parent: HTMLElement, options: DiscussionOptions
     });
 
     const unsubscribe = store.subscribe(() => refresh());
+    const unsubscribeAgents = onAgentStatus(() => refresh());
     const teardown = () => {
         unsubscribe();
+        unsubscribeAgents();
         watch(false);
+        awaitSelection(false);
         releaseConfirm();
         resizes?.disconnect();
         if (measureTimer !== null) {

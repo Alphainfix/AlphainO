@@ -12,6 +12,7 @@ import { availableModels, ollamaModels, selectedModel } from '../agent/models';
 import { nodeFetch } from '../agent/nodeFetch';
 import { DEFAULT_OLLAMA_BASE_URL } from '../agent/provider';
 import type { PrefStore } from '../settings';
+import { writeClipboard } from '../clipboard';
 import { t } from '../i18n';
 import { confirmInModal } from './confirm';
 import {
@@ -83,14 +84,7 @@ export function obsidianSettingsHost(plugin: SettingsPlugin): SettingsHost {
         openUrl: (url) => {
             window.open(url);
         },
-        copyText: async (text) => {
-            try {
-                await navigator.clipboard.writeText(text);
-                return true;
-            } catch {
-                return false;
-            }
-        },
+        copyText: (text) => writeClipboard(text),
         models: {
             refresh,
             releaseRemoved: (providerIds) => {

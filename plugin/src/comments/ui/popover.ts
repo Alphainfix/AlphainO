@@ -551,7 +551,7 @@ export class CommentPopover {
             this.refreshRange();
         }
         const slot = node(content, 'div', 'alphaino-comments-popover-thread');
-        current.discussion = renderDiscussion(slot, { host, owner, threadId: topicId, initiallyOpen: true, collapsed: false, foldStyle: 'none' });
+        current.discussion = renderDiscussion(slot, { host, owner, threadId: topicId, initiallyOpen: true, collapsed: true, peek: 3, foldStyle: 'link' });
         current.discussion.open({ focus: false, scroll: false });
         current.content.focus({ preventScroll: true });
         if (commentId) {

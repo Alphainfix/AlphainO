@@ -43,12 +43,12 @@ export function commentToolSchemas(): ToolSchema[] {
         {
             name: 'find_comments',
             description:
-                "Search comment threads across the whole vault: by words in the comments or in the commented passage, by who wrote them, and by whether they are resolved. A thread can be the user’s, AlphainO’s or Claude’s, and each result says who wrote it.",
+                "Search comment threads across the whole vault: by words in the comments or in the commented passage, by who wrote them, and by whether they are resolved. A thread can be the user’s, AlphainO’s, Claude’s or an agent’s (one asked with @ in a comment), and each result says who wrote it.",
             parameters: {
                 type: 'object',
                 properties: {
                     text_contains: { type: 'string', description: 'Words in a comment or in the commented passage.' },
-                    author: { type: 'string', enum: ['user', 'alphaino', 'claude'], description: 'Who wrote the first comment of the thread.' },
+                    author: { type: 'string', description: "Who wrote the first comment of the thread: 'user', 'alphaino', 'claude', or an agent's name after @ (the name it answers under)." },
                     include_resolved: { type: 'boolean', description: 'Also list resolved threads. Default false.' },
                     limit: { type: 'integer', description: `How many threads to return (default ${DEFAULT_FIND_LIMIT}, at most ${MAX_FIND_LIMIT}).` },
                 },
@@ -162,7 +162,15 @@ function commentRow(record: CommentRecord, store: CommentStore) {
 async function describeThread(app: App, store: CommentStore, thread: CommentThread, noteText: string | null): Promise<Record<string, unknown>> {
     const anchor = thread.root.anchor;
     if (!anchor) return {};
-    const place = noteText !== null ? resolveAnchor(anchor, noteText) : ({ status: 'detached' } as AnchorResolution);
+    let place: AnchorResolution = { status: 'detached' } as AnchorResolution;
+    // A place the anchor code does not take (written by another program) is a lost one, as in the comments view.
+    if (noteText !== null) {
+        try {
+            place = resolveAnchor(anchor, noteText);
+        } catch {
+            place = { status: 'detached' } as AnchorResolution;
+        }
+    }
     const current = place.status === 'attached' && !place.deleted ? place.quote : '';
     return {
         thread_id: thread.root.id,
