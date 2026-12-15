@@ -592,7 +592,7 @@ body button.alphaino-discussion-fold:not(.is-link):focus-visible { outline: none
 .alphaino-discussion-meta > .alphaino-discussion-agent { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: default; }
 .alphaino-discussion-text .alphaino-comment-render > :first-child { margin-top: 0; }
 .alphaino-discussion-text .alphaino-comment-render > :last-child { margin-bottom: 0; }
-/* A comment's text can be selected and copied (owner, 12-04): Obsidian turns selection off on its whole interface
+/* A comment's text can be selected and copied: Obsidian turns selection off on its whole interface
    (body) and back on only in notes and editors. */
 .alphaino-discussion-text { -webkit-user-select: text; user-select: text; cursor: auto; }
 .alphaino-discussion :is(pre, table, .math-block) { max-width: 100%; overflow: auto; }

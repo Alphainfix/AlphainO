@@ -1,5 +1,5 @@
 /**
- * Files dragged or pasted into the message box (owner, 2026-11-30; `功能差距-调研.md` §4).
+ * Files dragged or pasted into the message box.
  *
  * - A file in the vault is kept by its vault path. A file outside the vault is kept by its address on this computer
  *   only (Electron's `webUtils.getPathForFile`; `File.path` is gone since Electron 32) and read when it is used:

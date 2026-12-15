@@ -30,8 +30,8 @@ export interface CommentSettings {
 export const MARGIN_WIDTH = Object.freeze({ min: 220, max: 400, step: 10 });
 
 export const DEFAULT_COMMENT_SETTINGS: CommentSettings = Object.freeze({
-    // In-note comments (the margin, the selection pill, floating cards) are a switch, off until turned on
-    // (the owner, 11-30): by default threads live in the sidebar list.
+    // In-note comments (the margin, the selection pill, floating cards) are a switch, off until turned on:
+    // by default threads live in the sidebar list.
     margin: false,
     marginAutoFold: true,
     marginWidth: 280,

@@ -688,7 +688,7 @@
 }
 
 /*
- * The settings page, read at a glance (the owner, 11-26): room between the sections; each card on Obsidian's
+ * The settings page, read at a glance: room between the sections; each card on Obsidian's
  * setting-group background with a visible edge; fields in the form-field colour with a border; a dropdown with
  * Obsidian's arrows. (Obsidian's sheet draws a select without its `dropdown` class, in the macOS settings, as bare
  * right-aligned text.) Only this page: the chat keeps AlphainZ's look.
@@ -812,7 +812,7 @@
   border: 0;
 }
 
-/* The message box and the questions in Obsidian's shapes, toward AlphainO's first look (the owner, 11-26): Obsidian's
+/* The message box and the questions in Obsidian's shapes, toward AlphainO's first look: Obsidian's
    large radius; the box on the note background with Obsidian's border, its border stronger while typing, as Obsidian's
    inputs do. Inside, AlphainZ's layout is unchanged. */
 .alphainz-root .alphaino-composer.user-message-display {
@@ -840,7 +840,7 @@
   border-radius: var(--radius-m);
 }
 
-/* No hover tooltips anywhere in AlphainO (the owner's choice): Obsidian shows an element's aria-label as a
+/* No hover tooltips anywhere in AlphainO: Obsidian shows an element's aria-label as a
    black tooltip unless --no-tooltip is "true" on it, and the property inherits. The aria-labels stay for
    screen readers. Native `title` tooltips are removed by src/view/noTitles.ts. */
 .alphainz-root,

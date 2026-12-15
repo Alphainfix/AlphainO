@@ -179,6 +179,12 @@ type ClipBox = { left: number; right: number; top: number; bottom: number };
 /** What cuts off a section's text: the scrollers around it (Reading view, an embed, the editor) and a pane's content. */
 const CLIPS = '.markdown-preview-view, .cm-scroller, .view-content';
 
+/** A section's column (its parent) and every scroller around it: a change in their size can move the section's text. */
+function holdersOf(el: HTMLElement, into: Set<Element>): void {
+    if (el.parentElement) into.add(el.parentElement);
+    for (let at: Element | null = el.closest(CLIPS); at; at = at.parentElement?.closest(CLIPS) ?? null) into.add(at);
+}
+
 /** How a rendered section lines up with the saved text (cached until either changes). */
 function sectionMap(entry: SectionEntry, snapshot: Snapshot, fresh = false): SectionMapping {
     const cached = mappings.get(entry);
@@ -365,7 +371,9 @@ export class ReadingMarks {
     private readonly win: (Window & typeof globalThis) | null;
     private frame: (() => void) | null = null;
     private overlay: HTMLElement | null = null;
-    private drawing: { listeners: Array<() => void>; observer: ResizeObserver | null } | null = null;
+    private drawing: { listeners: Array<() => void>; observer: ResizeObserver | null; mutations: MutationObserver | null } | null = null;
+    /** What holds the drawn sections (see watchAround), watched by the drawing's ResizeObserver besides the sections. */
+    private readonly watched = new Set<Element>();
     private readonly pool: HTMLElement[] = [];
     private readonly segments = new Map<string, { snapshot: Snapshot; revision: number; segments: RangeSegment[] }>();
     private readonly toolbar: SelectionToolbar;
@@ -414,6 +422,7 @@ export class ReadingMarks {
             this.drawing?.observer?.unobserve(entry.el);
         } catch {
             this.drawing?.observer?.disconnect();
+            this.watched.clear();
         }
         if (!this.entries.size) this.dispose();
         else this.redraw();
@@ -493,6 +502,8 @@ export class ReadingMarks {
         if (!on) {
             for (const off of this.drawing?.listeners ?? []) off();
             this.drawing?.observer?.disconnect();
+            this.drawing?.mutations?.disconnect();
+            this.watched.clear();
             this.overlay?.remove();
             this.overlay = null;
             this.drawing = null;
@@ -513,7 +524,47 @@ export class ReadingMarks {
         const Observer = this.win?.ResizeObserver;
         const observer = Observer ? new Observer(this.redraw) : null;
         for (const entry of this.entries) observer?.observe(entry.el);
-        this.drawing = { listeners, observer };
+        const Mutations = this.win?.MutationObserver;
+        this.drawing = { listeners, observer, mutations: Mutations ? new Mutations(this.redraw) : null };
+    }
+
+    /**
+     * Watch what holds the drawn sections, not only the sections: opening or closing a sidebar narrows or widens the pane
+     * and moves its text (the readable-width column is centred) while every section keeps its size, and the properties or
+     * a picture above can push a section down the same way. Nothing else reports that, and the bars, placed on screen
+     * once, would stay where the text was, even over the file list. Their children are watched as well: when a
+     * sidebar's animation ends, Obsidian takes the sections out of their column and puts them back a moment later, at
+     * the same size, so a draw in between finds none and nothing else would bring the bars back. A holder is kept while
+     * it is in the page, though no section of it was in place at the last draw.
+     */
+    private watchAround(holders: Set<Element>): void {
+        const drawing = this.drawing;
+        if (!drawing) {
+            this.watched.clear();
+            return;
+        }
+        const sections = new Set<Element>([...this.entries].map((entry) => entry.el));
+        let changed = false;
+        for (const el of this.watched) {
+            if (holders.has(el) || el.isConnected) continue;
+            this.watched.delete(el);
+            changed = true;
+            if (sections.has(el)) continue;
+            try {
+                drawing.observer?.unobserve(el);
+            } catch {
+                // Gone with its window.
+            }
+        }
+        for (const el of holders) {
+            if (this.watched.has(el)) continue;
+            this.watched.add(el);
+            changed = true;
+            drawing.observer?.observe(el);
+        }
+        if (!changed || !drawing.mutations) return;
+        drawing.mutations.disconnect();
+        for (const el of this.watched) drawing.mutations.observe(el, { childList: true });
     }
 
     /**
@@ -544,10 +595,12 @@ export class ReadingMarks {
         const lines: Array<{ topicId: string; left: number; top: number; width: number; hue: number }> = [];
         const height = this.win?.innerHeight || 0;
         const clips = new Map<Element, ClipBox>();
+        const holders = new Set<Element>();
         for (const entry of this.entries) {
             if (!byPath.has(entry.path)) byPath.set(entry.path, this.segmentsOf(entry.path));
             const segments = byPath.get(entry.path) as RangeSegment[];
             if (!segments.length || !entry.el.isConnected) continue;
+            holdersOf(entry.el, holders);
             const box = entry.el.getBoundingClientRect();
             const clip = this.clipOf(entry.el, clips, height);
             if ((box.width <= 0 && box.height <= 0) || box.bottom < clip.top || box.top > clip.bottom) continue;
@@ -563,6 +616,7 @@ export class ReadingMarks {
             }
         }
         this.setDrawing([...byPath.values()].some((segments) => segments.length));
+        this.watchAround(holders);
         if (!this.overlay) return;
         const now = Date.now();
         const flashingId = host.flashing && now < host.flashing.until ? host.flashing.id : '';

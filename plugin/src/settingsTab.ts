@@ -86,7 +86,7 @@ export class AlphainOSettingTab extends PluginSettingTab {
     }
 
     /**
-     * Orbit Comments' settings. In-note comments are a switch, off by default (the owner, 11-30); its three
+     * Orbit Comments' settings. In-note comments are a switch, off by default; its three
      * settings (folding, width, resolved threads) show only while it is on.
      */
     private comments(containerEl: HTMLElement): void {

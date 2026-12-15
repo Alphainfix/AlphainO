@@ -1,5 +1,5 @@
 /**
- * Settings → Permissions (owner, 2026-11-30): Read only / Manual / Full access, and under them AlphainZ's rows, one per
+ * Settings → Permissions: Read only / Manual / Full access, and under them AlphainZ's rows, one per
  * kind of change, each Always ask / Always apply / Always review later (src/permissions/policy.ts). Changing a row
  * makes the level "By kind". The rules that hold at every level are listed under the rows.
  */

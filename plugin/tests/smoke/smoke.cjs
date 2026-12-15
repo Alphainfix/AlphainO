@@ -474,7 +474,7 @@ const inboxServer = http.createServer((req, res) => {
     check('the rail has a mark for each question', root.querySelectorAll('.conversation-rail-mark').length === 2);
     check('the chip went with the newer answer', !root.querySelector('.alphaino-suggestion'));
     // An answer's Copy button, through the clipboard of the window the chat is in; one that refuses (a window without
-    // focus) is said, not silent (owner, 12-05).
+    // focus) is said, not silent.
     {
         const copyButton = root.querySelector('.alphaino-run-footer button[aria-label="Copy"]');
         const copied = [];
@@ -1011,7 +1011,7 @@ const inboxServer = http.createServer((req, res) => {
         const footLabels = [...(foot?.querySelectorAll('button') ?? [])].filter((b) => !b.hidden).map((b) => b.textContent);
         check('comments: Reply and Resolve sit side by side under the thread', JSON.stringify(footLabels) === JSON.stringify(['Reply', 'Resolve']));
         check('comments: no composer is built until Reply asks for one', !card(first.root.id)?.querySelector('.alphaino-discussion-live'));
-        // Edit (the owner's request): the pencil swaps the text for a composer holding it; Save comment writes it.
+        // Edit: the pencil swaps the text for a composer holding it; Save comment writes it.
         action(first.root.id, 'Edit').click();
         await commentPause(40);
         const editBox = rowOf(first.root.id)?.querySelector('.alphaino-discussion-edit textarea');
@@ -1100,7 +1100,7 @@ const inboxServer = http.createServer((req, res) => {
         rowOf(reply.id)?.querySelector('.alphaino-discussion-undo')?.click();
         await commentPause(80);
         check('comments: Undo brings the reply back', plugin.comments.record(reply.id)?.deleted === false && (rowOf(reply.id)?.textContent ?? '').includes('A reply to delete'));
-        // A comment's text can be selected and copied (owner, 12-04): ⋯ → Copy takes the comment as written; a right-click
+        // A comment's text can be selected and copied: ⋯ → Copy takes the comment as written; a right-click
         // on text selected in the thread offers Copy (nothing without a selection); the sheet lets the text be selected.
         {
             const copied = [];
@@ -1274,7 +1274,7 @@ const inboxServer = http.createServer((req, res) => {
         check('settings: Way → Connects to AlphainO replaces the inbox rows with the address for the agent', !!connectRow && !settingRow('Inbox address') && plugin.agentSettingsHost().agents()[0]?.mode === 'connect' && (plugin.mcpEnabled() ? connectText.includes('/alphaino/mcp?agent=helper') : connectText.startsWith('Turn on the MCP server first')));
         await pickWay('push');
         check('settings: back to Sends to its inbox, the inbox rows return', !!settingRow('Inbox address') && plugin.agentSettingsHost().agents()[0]?.mode === 'push');
-        // The owner's way in (12-03): a new agent named claude while it still sends (refused, and said why), then
+        // A new agent named claude while it still sends (refused, and said why), then
         // Connects to AlphainO: it stays, takes the name and shows the address. It used to vanish on the redraw.
         const lastRow = (name) => [...tab.containerEl.querySelectorAll('.setting-item')].filter((row) => row.querySelector('.setting-item-name')?.textContent === name).pop();
         const typeInto = (input, value) => {

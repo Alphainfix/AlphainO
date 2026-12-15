@@ -1238,7 +1238,7 @@ export default class AlphainOPlugin extends Plugin {
 
     /**
      * A new tab just left of the chat's, in its tab group: the chat's tab, whose panda lights up, stays the
-     * rightmost (the owner, 11-26). Null when the chat is not open in a tab group.
+     * rightmost. Null when the chat is not open in a tab group.
      */
     private leafBeforeChat(): WorkspaceLeaf | null {
         const chat = this.app.workspace.getLeavesOfType(VIEW_TYPE_CHAT)[0];
@@ -1629,8 +1629,8 @@ export default class AlphainOPlugin extends Plugin {
      * panda, the comments) are there to find: the comments just left of the chat, whose tab stays the
      * rightmost. Neither is shown or focused. Once per view and computer, kept in local storage: closing one
      * is the user's choice there, and data.json, which syncs with the vault, must not decide for another
-     * computer (11-29: the owner's Windows PC got the Mac's "placed" and showed neither tab until the panda
-     * was clicked and the comments opened).
+     * computer (one that got another computer's synced "placed" showed neither tab until the panda was clicked
+     * and the comments opened).
      *
      * A tab the saved layout had when the plugin loaded counts as there (`tabsInLayout`): when the plugin is
      * turned on in a layout that is ready already (trusting the vault's plugins), this runs right after the

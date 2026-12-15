@@ -1,6 +1,6 @@
 /**
- * Asking an agent from a note's text (owner, 12-04: no pop-up card needed, only an @agent in the text, and the agent
- * comes and looks for itself).
+ * Asking an agent from a note's text: no pop-up card, only an @agent in the text, and the agent comes and looks
+ * for itself.
  * "@name" of an agent set up here (Settings → Agents), typed in a note on this computer, stays in the text; once its
  * line is done it becomes an ask: a comment thread AlphainO writes for the user on the passage from the @ to the end of
  * the line, saying that passage (`bodyAskLogin` in src/agents/asks.ts knows it from that alone; the journal has no

@@ -1,7 +1,7 @@
 /**
- * What AlphainO may change in the vault, and how each change is approved (owner, 2026-11-30).
+ * What AlphainO may change in the vault, and how each change is approved.
  *
- * Three levels, as the owner chose them: Read only (no tool that writes is offered), Manual (every change waits on a
+ * Three levels: Read only (no tool that writes is offered), Manual (every change waits on a
  * card for the user's Apply) and Full access (changes go in at once, marked for review as before). Under them, as on
  * AlphainZ's Permissions page, each kind of change has its own rule: Always ask, Always apply, or Always review later
  * (nothing is asked while the answer is written; the changes wait on their cards and are applied or rejected after it).

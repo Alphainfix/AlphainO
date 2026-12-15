@@ -376,6 +376,62 @@ describe('Reading view as the note changes', () => {
         expect(r.controller.readingSections('Renamed.md')).toHaveLength(0);
     });
 
+    it('moves the bars with the text when a sidebar opens or closes, though the section keeps its size', async () => {
+        const r = await reading();
+        // jsdom has no ResizeObserver: a stand-in that records what it watches and can report a change.
+        const observers: Array<{ targets: Set<Element>; callback: () => void }> = [];
+        (r.dom.window as unknown as Record<string, unknown>).ResizeObserver = class {
+            readonly targets = new Set<Element>();
+            constructor(readonly callback: () => void) {
+                observers.push(this);
+            }
+            observe(target: Element) {
+                this.targets.add(target);
+            }
+            unobserve(target: Element) {
+                this.targets.delete(target);
+            }
+            disconnect() {
+                this.targets.clear();
+            }
+        };
+        // The pane is 1000 px wide and the note's column (readable line width, 700 px) sits in its middle.
+        let line: Box = { left: 200, right: 280, top: 200, bottom: 218 };
+        const boxes: Record<string, Box> = {
+            pane: { left: 0, right: 1000, top: 100, bottom: 700 },
+            scroller: { left: 0, right: 1000, top: 100, bottom: 700 },
+            s1: { left: 150, right: 850, top: 150, bottom: 250 },
+        };
+        layout(r.dom, boxes, () => [line]);
+        r.process();
+        const bars = () => Array.from(r.doc.querySelectorAll<HTMLElement>('.alphaino-comment-reading-line')).map((bar) => [bar.style.top, bar.style.left, bar.style.width]);
+        (r.marks() as unknown as { draw(): void }).draw();
+        expect(bars()).toEqual([['219px', '200px', '80px']]);
+        const [observer] = observers;
+        const scroller = r.doc.getElementById('scroller') as HTMLElement;
+        // Besides the section: its column and the scrollers around it.
+        for (const el of [scroller.querySelector('.markdown-preview-sizer'), scroller, r.doc.getElementById('pane')]) expect(observer.targets.has(el as Element)).toBe(true);
+        // The left sidebar opens: the pane loses 300 px and the column moves right 150 px; only the pane changes size.
+        boxes.pane = boxes.scroller = { left: 300, right: 1000, top: 100, bottom: 700 };
+        boxes.s1 = { left: 300, right: 1000, top: 150, bottom: 250 };
+        line = { left: 350, right: 430, top: 200, bottom: 218 };
+        observer.callback();
+        await wait(50);
+        expect(bars()).toEqual([['219px', '350px', '80px']]);
+        // When the sidebar's animation ends, Obsidian takes the sections out and puts them back at the same size:
+        // a draw in between finds none, and putting them back has to bring the bars back.
+        const section = r.doc.getElementById('s1') as HTMLElement;
+        const column = section.parentElement as HTMLElement;
+        section.remove();
+        observer.callback();
+        await wait(50);
+        expect(bars()).toEqual([]);
+        expect(observer.targets.has(column)).toBe(true);
+        column.appendChild(section);
+        await wait(50);
+        expect(bars()).toEqual([['219px', '350px', '80px']]);
+    });
+
     it('draws a passage\'s bar only inside its pane: never over the view header, and cut at the pane\'s sides', async () => {
         const r = await reading();
         let line: Box = { left: 60, right: 140, top: 40, bottom: 58 };

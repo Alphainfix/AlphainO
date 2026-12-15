@@ -1,5 +1,5 @@
 /**
- * The changes waiting for the user, as their answers store them (owner 12-01: as AlphainZ keeps them).
+ * The changes waiting for the user, as their answers store them (as AlphainZ keeps them).
  *
  * AlphainZ keeps what a run proposed inside the run, under `agent_actions` (its `AgentAction`: id, run_id,
  * toolcall_id, action_type, status, proposed_data, result_data, error_message, created_at, updated_at), so a proposal

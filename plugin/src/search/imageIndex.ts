@@ -659,18 +659,34 @@ export class ImageIndex {
         return false;
     }
 
-    /** Comes back for the files that could not be read when the first of them is due. */
+    /**
+     * Comes back for the files that could not be read, each when it is due. The timer is set for the next file
+     * still waiting, and set again every time it runs: for the next one, or for the same one when it ran early (a
+     * timer can run a little before Date.now() reaches its time: Node counts from the event loop's cached time, and
+     * a clock can be set back). A file that comes due with no timer left is not read until something else starts the
+     * index, and whenIdle waits for it until then. Files already due are the pump's, or the pause's when it ends.
+     * A retry is never set more than MAX_READ_RETRY_MS ahead, so one further off means the clock was set back: it is
+     * brought back within that. Left as it was, the file would wait as long as the clock went back, and a delay past
+     * a timer's limit (2^31 ms, about 24.8 days) runs the timer at once, which, setting itself again, would keep
+     * running every few milliseconds.
+     */
     private wakeForDeferred(): void {
         if (this.deferTimer) clearTimeout(this.deferTimer);
         this.deferTimer = null;
+        if (!this.running) return;
+        const now = Date.now();
         let next = Infinity;
-        for (const [path, later] of this.deferred) if (this.entries.has(path)) next = Math.min(next, later.until);
-        if (!Number.isFinite(next) || !this.running) return;
+        for (const [path, later] of this.deferred) {
+            if (later.until - now > MAX_READ_RETRY_MS) later.until = now + MAX_READ_RETRY_MS;
+            if (later.until > now && this.entries.has(path)) next = Math.min(next, later.until);
+        }
+        if (!Number.isFinite(next)) return;
         this.deferTimer = setTimeout(() => {
             this.deferTimer = null;
+            this.wakeForDeferred();
             this.kick();
             this.emit(true);
-        }, Math.max(0, next - Date.now()));
+        }, next - now);
     }
 
     private kick(): void {

@@ -235,6 +235,8 @@ skills into [`plugin/skills/`](plugin/skills/README.md).
 
 ## Changelog
 
+- **0.0.4** (2026-12-15): in Reading view, a comment's underline stays on its text when a sidebar opens or
+  closes; a picture that could not be read for the moment is read again when it is due.
 - **0.0.3** (2026-12-05): ask an agent with @ in a comment or in a note's text, through its inbox or through
   AlphainO's MCP server; long threads and long comments fold; a comment's text can be selected and copied; links
   that open a comment.

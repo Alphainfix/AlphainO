@@ -1,5 +1,5 @@
 /**
- * No hover tooltips in AlphainO (the owner's choice, 2026-11-26).
+ * No hover tooltips in AlphainO.
  *
  * Obsidian draws an element's aria-label as a black tooltip unless the CSS property --no-tooltip is "true"
  * on it; styles/alphaino.css sets that on AlphainO's views, and custom properties inherit. What is left are

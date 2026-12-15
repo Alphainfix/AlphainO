@@ -1,5 +1,5 @@
 import type { App } from 'obsidian';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { quantizeToInt8 } from '@beaver/agent-llm/embeddings';
 import { ModelRequestError } from '@beaver/agent-llm/sse';
 import { summarizeToolResult } from '@beaver/agent-llm/agentLoop';
@@ -123,6 +123,26 @@ function setup(options: Partial<ImageIndexOptions> & { files?: Record<string, st
 async function settle(index: ImageIndex, ms = 30): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, ms));
     await index.whenIdle();
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Whether the index is idle within `ms`; false when nothing is coming back for the work left. */
+async function idleWithin(index: ImageIndex, ms: number): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), ms);
+    });
+    try {
+        return await Promise.race([index.whenIdle().then(() => true), late]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/** A read that fails with a passing error (a file iCloud is still downloading, say). */
+function busy(): Error {
+    return Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
 }
 
 describe('the picture index', () => {
@@ -407,6 +427,104 @@ describe('the picture index, after review', () => {
         expect(index.status()).toMatchObject({ imagesIndexed: 3, skipped: 1, retrying: 0 });
         expect(embedder!.described).toContain('a cat sleeping on a sofa');
         await index.stop();
+    });
+
+    it('reads a file again when its retry timer runs before the clock gets there', async () => {
+        // A timer can run a little before Date.now() reaches the time it was set for (Node counts from the event
+        // loop's cached time; a clock can be set back). Here the clock falls 50 ms behind once the retry is set.
+        const realNow = Date.now.bind(Date);
+        let behind = 0;
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() - behind);
+        try {
+            const { index, vault, embedder } = setup({ readRetryMs: 20 });
+            const readBinary = vault.readBinary.bind(vault);
+            let failures = 1;
+            (vault as unknown as { readBinary: typeof readBinary }).readBinary = async (file) => {
+                if (file.path === 'Pictures/cat.png' && failures > 0) {
+                    failures -= 1;
+                    // Runs after the index has set its timer for this failure.
+                    setTimeout(() => (behind = 50), 0);
+                    throw busy();
+                }
+                return readBinary(file);
+            };
+            await index.start();
+            await settle(index);
+            expect(failures).toBe(0);
+            await sleep(150);
+            expect(await idleWithin(index, 2000)).toBe(true);
+            expect(index.status()).toMatchObject({ imagesIndexed: 3, skipped: 1, retrying: 0 });
+            expect(embedder!.described).toContain('a cat sleeping on a sofa');
+            await index.stop();
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    it('comes back for every file that could not be read, not only the first one due', async () => {
+        // The cat fails at once and is due again after 60 ms; the beach fails 40 ms later, so it is due 40 ms after
+        // the cat. Reading the cat again must leave a timer for the beach.
+        const { index, vault, embedder } = setup({ readRetryMs: 60 });
+        const readBinary = vault.readBinary.bind(vault);
+        const failing = new Set(['Pictures/cat.png', 'Trips/beach.jpeg']);
+        (vault as unknown as { readBinary: typeof readBinary }).readBinary = async (file) => {
+            if (failing.delete(file.path)) {
+                if (file.path === 'Trips/beach.jpeg') await sleep(40);
+                throw busy();
+            }
+            return readBinary(file);
+        };
+        await index.start();
+        await settle(index);
+        expect(failing.size).toBe(0);
+        await sleep(200);
+        expect(await idleWithin(index, 2000)).toBe(true);
+        expect(index.status()).toMatchObject({ imagesIndexed: 3, skipped: 1, retrying: 0 });
+        expect(embedder!.described).toEqual(expect.arrayContaining(['a cat sleeping on a sofa', 'a photo of the beach at sunset']));
+        await index.stop();
+    });
+
+    it('keeps its retry timer within half an hour when the clock is set back by weeks', async () => {
+        // A retry is at most half an hour ahead; one weeks ahead means the clock was set back. Its delay would pass a
+        // timer's limit (2^31 ms, about 24.8 days), so the timer would run at once and, setting itself again, keep
+        // running every few milliseconds. Here the clock goes 30 days back once the retry is set.
+        const realNow = Date.now.bind(Date);
+        const realSetTimeout = globalThis.setTimeout;
+        let behind = 0;
+        const delays: number[] = [];
+        const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() - behind);
+        const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((handler: () => void, ms?: number) => {
+            delays.push(ms ?? 0);
+            return realSetTimeout(handler, ms);
+        }) as unknown as typeof setTimeout);
+        try {
+            const { index, vault } = setup({ readRetryMs: 20 });
+            const readBinary = vault.readBinary.bind(vault);
+            let failures = 1;
+            (vault as unknown as { readBinary: typeof readBinary }).readBinary = async (file) => {
+                if (file.path === 'Pictures/cat.png' && failures > 0) {
+                    failures -= 1;
+                    // Runs after the index has set its timer for this failure.
+                    realSetTimeout(() => (behind = 30 * 24 * 3_600_000), 0);
+                    throw busy();
+                }
+                return readBinary(file);
+            };
+            await index.start();
+            await settle(index);
+            expect(failures).toBe(0);
+            // The retry timer (20 ms) has run by now, with the clock 30 days back.
+            await sleep(60);
+            const before = delays.length;
+            await sleep(150);
+            expect(delays.filter((ms) => ms > 30 * 60_000)).toEqual([]);
+            expect(delays.length - before).toBeLessThan(20);
+            expect(index.status()).toMatchObject({ retrying: 1 });
+            await index.stop();
+        } finally {
+            timers.mockRestore();
+            clock.mockRestore();
+        }
     });
 
     it('tells a search that indexing stopped, and that some pictures can never be found', async () => {
