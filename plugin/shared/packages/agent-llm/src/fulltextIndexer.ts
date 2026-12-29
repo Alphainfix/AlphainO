@@ -432,8 +432,15 @@ export async function runFulltextIndex(
  * that most of the library has never been indexed — and that difference is the
  * whole value of the answer.
  */
-export function coverageNote(indexed: number, total: number): string | null {
+export function coverageNote(indexed: number, total: number, place: 'library' | 'sources' = 'library'): string | null {
     if (total === 0 || indexed >= total) return null;
+    if (place === 'sources') {
+        return (
+            `Only ${indexed} of the ${total} PDFs in the Sources set for this chat are indexed for full text, ` +
+            `so this searched part of them, not all of them. Say so when it matters ` +
+            `to the answer — a paper missing here may still discuss the topic.`
+        );
+    }
     return (
         `Only ${indexed} of ${total} PDFs in this library are indexed for full text, ` +
         `so this searched part of the library, not all of it. Say so when it matters ` +

@@ -215,10 +215,22 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "正在文档中搜索",
   "Searching your library":
     "正在搜索你的文献库",
+  "Searching figures in your library":
+    "正在搜索文献库里的图",
+  "Viewing an image":
+    "查看图片",
   "Searching the literature":
     "正在检索文献",
+  "Looking up a paper":
+    "正在查找论文",
+  "Finding papers that cite it":
+    "正在查找引用它的论文",
+  "Reading its reference list":
+    "正在查看参考文献",
   "Proposing a highlight":
     "建议高亮",
+  "Proposing a sticky note":
+    "建议便笺",
   "Adding papers to your library":
     "正在把论文加入你的文献库",
 
@@ -1586,6 +1598,10 @@ export const ZH_CN: Readonly<Record<string, string>> = {
   "Filter library by tag":
     "按标签筛选文献库",
 
+  // react/components/messages/MarkdownErrorBoundary.tsx
+  "This message could not be formatted. Showing its text as is.":
+    "这条消息没能排版，下面是它的原文。",
+
   // react/components/messages/NoteDisplay.tsx
   "Reveal in Zotero":
     "在 Zotero 中显示",
@@ -2669,6 +2685,8 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "{name} 支持的思考档位",
   "{name} takes {value}":
     "{name} 支持“{value}”",
+  "cannot read figures":
+    "看不了图",
   "None ticked: no thinking setting is sent, and the composer offers none.":
     "都不勾选：不发送任何思考设置，输入框旁也不提供选择。",
   "Context window":
@@ -2729,8 +2747,14 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "移除这一行",
   "Reads figures":
     "能看图",
-  "Check whether {id} reads figures":
-    "检查 {id} 是否能看图",
+  "Check which thinking settings {id} takes and whether it reads figures":
+    "检查 {id} 支持哪些思考档位、能不能看图",
+  "Asks every thinking setting once, each with a small picture":
+    "每个思考档位各问一次，每次附一张小图",
+  "Checking thinking settings and figures… {done}/{total}":
+    "正在检查思考档位和看图… {done}/{total}",
+  "Stop checking {id}":
+    "停止检查 {id}",
   "Check":
     "检查",
   "In use":
@@ -2919,26 +2943,26 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "首选推荐：能看图、能调用工具，价格低。",
   "deepseek-flash — DeepSeek V4.1 Flash: 1M context, reads figures, calls tools. $0.15/M in · $0.60/M out, twice that at peak hours (weekdays 01:00–04:00 and 06:00–10:00 UTC). A stored choice of a retired V4 model runs as deepseek-flash.":
     "deepseek-flash——DeepSeek V4.1 Flash：100 万上下文，能看图、能调用工具。输入每百万 0.15 美元 · 输出每百万 0.60 美元，高峰时段（工作日 UTC 01:00–04:00 和 06:00–10:00）加倍。之前选择的已停用 V4 模型会按 deepseek-flash 运行。",
-  "One subscription for DeepSeek V4.1 Flash, GLM 5.3, Kimi K3.1 and more.":
-    "一个订阅就能用 DeepSeek V4.1 Flash、GLM 5.3、Kimi K3.1 等模型。",
-  "A monthly subscription instead of a per-token bill: DeepSeek V4.1 Flash (the default), GLM 5.3 Flash, Kimi K3.1 Pro, MiniMax M3.1 Flash, DeepSeek V4 Pro and GLM 5.3 behind one key, within five-hour, weekly and monthly allowances. All call tools; all but the last two read figures. They always think before they answer: the lightest setting is Low, or High for DeepSeek V4 Pro.":
-    "按月订阅，不按 token 计费：一个 key 就能用 DeepSeek V4.1 Flash（默认）、GLM 5.3 Flash、Kimi K3.1 Pro、MiniMax M3.1 Flash、DeepSeek V4 Pro 和 GLM 5.3，用量按 5 小时、每周和每月的额度计算。都能调用工具，除了最后两个都能看图。它们总会先思考再回答：最轻的档位是 Low，DeepSeek V4 Pro 是 High。",
+  "One subscription for DeepSeek V4.1 Flash, GLM 5.4, Kimi K3.1, MiniMax M4 and more.":
+    "一个订阅就能用 DeepSeek V4.1 Flash、GLM 5.4、Kimi K3.1、MiniMax M4 等模型。",
+  "A monthly subscription instead of a per-token bill: DeepSeek V4.1 Flash (the default), GLM 5.3 Flash, GLM 5.4, Kimi K3.1 Pro, MiniMax M4, MiniMax M3.1 Flash, DeepSeek V4 Pro and GLM 5.3 behind one key, within five-hour, weekly and monthly allowances. All call tools; all but the last two read figures. They always think before they answer: the lightest setting is Low, or High for DeepSeek V4 Pro.":
+    "按月订阅，不按 token 计费：一个 key 就能用 DeepSeek V4.1 Flash（默认）、GLM 5.3 Flash、GLM 5.4、Kimi K3.1 Pro、MiniMax M4、MiniMax M3.1 Flash、DeepSeek V4 Pro 和 GLM 5.3，用量按 5 小时、每周和每月的额度计算。都能调用工具，除了最后两个都能看图。它们总会先思考再回答：最轻的档位是 Low，DeepSeek V4 Pro 是 High。",
   "GLM 5.3 Flash and DeepSeek V4.1 Flash behind one key.":
     "一个 key 就能用 GLM 5.3 Flash 和 DeepSeek V4.1 Flash。",
   "Reaches GLM 5.3 Flash (1.3M context, reads figures, ~$0.08/M in) and DeepSeek V4.1 Flash (1M context, reads figures, $0.15/M in · $0.60/M out, no peak hours). Both call tools.":
     "可用 GLM 5.3 Flash（130 万上下文，能看图，输入每百万约 0.08 美元）和 DeepSeek V4.1 Flash（100 万上下文，能看图，输入每百万 0.15 美元 · 输出每百万 0.60 美元，没有高峰时段）。两者都能调用工具。",
   "Zhipu (BigModel)":
     "智谱（BigModel）",
-  "GLM 5.3 Flash from Zhipu directly.":
-    "直接使用智谱的 GLM 5.3 Flash。",
-  "GLM 5.3 Flash from Zhipu directly — 1M context, reads figures, calls tools.":
-    "直接使用智谱的 GLM 5.3 Flash——100 万上下文，能看图、能调用工具。",
-  "Gemini 3.8 Flash and 4 Argon; the same key runs Gemini Embedding for topic search.":
-    "Gemini 3.8 Flash 和 4 Argon；同一个 key 还能运行用于主题搜索的 Gemini Embedding。",
-  "Gemini 3.8 Flash (the default; $0.75/M in · $3.75/M out until 31 Dec 2026, then double), 3.5 Flash-Lite ($0.30/M in · $2.50/M out) and 4 Argon ($2/M in · $10/M out until 30 Nov 2026, then double). All read figures, call tools and think before they answer. The same key runs Gemini Embedding 2 for topic and full-text search. A key from a project without billing is free but tightly limited, and Google may use what it is sent to improve its products.":
-    "Gemini 3.8 Flash（默认；2026 年 12 月 31 日前输入每百万 0.75 美元 · 输出每百万 3.75 美元，之后翻倍）、3.5 Flash-Lite（输入每百万 0.30 美元 · 输出每百万 2.50 美元）和 4 Argon（2026 年 11 月 30 日前输入每百万 2 美元 · 输出每百万 10 美元，之后翻倍）。都能看图、调用工具，并会先思考再回答。同一个 key 还能运行 Gemini Embedding 2，用于主题和全文搜索。未开通计费的项目的 key 免费但限额很紧，而且 Google 可能会用收到的内容改进其产品。",
-  "GPT-4o and GPT-4o mini.":
-    "GPT-4o 和 GPT-4o mini。",
+  "GLM 5.3 Flash and GLM 5.4 from Zhipu directly.":
+    "直接使用智谱的 GLM 5.3 Flash 和 GLM 5.4。",
+  "GLM 5.3 Flash (the default) and GLM 5.4 from Zhipu directly — 1M context, both read figures and call tools. GLM 5.4 is the stronger model and costs about ten times as much.":
+    "直接使用智谱的 GLM 5.3 Flash（默认）和 GLM 5.4——100 万上下文，都能看图、能调用工具。GLM 5.4 更强，价格约为十倍。",
+  "Gemini 4 Hydrogen, 3.8 Flash and 4 Carbon; the same key runs Gemini Embedding for topic search.":
+    "Gemini 4 Hydrogen、3.8 Flash 和 4 Carbon；同一个 key 还能运行用于主题搜索的 Gemini Embedding。",
+  "Gemini 4 Hydrogen (the default; $1.50/M in · $7.50/M out), 3.8 Flash ($0.75/M in · $3.75/M out until 31 Dec 2026, then double), 3.5 Flash-Lite ($0.30/M in · $2.50/M out) and 4 Carbon ($4/M in · $20/M out). All read figures, call tools and think before they answer. The same key runs Gemini Embedding 2 for topic and full-text search. A key from a project without billing is free but tightly limited (4 Carbon is not offered free), and Google may use what it is sent to improve its products.":
+    "Gemini 4 Hydrogen（默认；输入每百万 1.50 美元 · 输出每百万 7.50 美元）、3.8 Flash（2026 年 12 月 31 日前输入每百万 0.75 美元 · 输出每百万 3.75 美元，之后翻倍）、3.5 Flash-Lite（输入每百万 0.30 美元 · 输出每百万 2.50 美元）和 4 Carbon（输入每百万 4 美元 · 输出每百万 20 美元）。都能看图、调用工具，并会先思考再回答。同一个 key 还能运行 Gemini Embedding 2，用于主题和全文搜索。未开通计费的项目的 key 免费但限额很紧（4 Carbon 不提供免费额度），而且 Google 可能会用收到的内容改进其产品。",
+  "GPT-6 Luna (the default) and GPT-6.2 Sol.":
+    "GPT-6 Luna（默认）和 GPT-6.2 Sol。",
 
   // react/components/PreferencesWindow.tsx
   "AlphainZ Settings":
@@ -3259,6 +3283,8 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "你添加的",
   "{name} · reads figures":
     "{name} · 能看图",
+  "{tier} · cannot read figures":
+    "{tier} · 看不了图",
   "None Selected":
     "未选择",
   "Model (recommended)":
@@ -4957,6 +4983,32 @@ export const ZH_CN: Readonly<Record<string, string>> = {
     "高",
   "Max":
     "最高",
+
+  // packages/agent-llm/src/tierCheck.ts
+  "Check stopped.":
+    "检查已停止。",
+  "Check stopped: {reason}":
+    "检查停止了：{reason}",
+  "This endpoint takes even a thinking setting that does not exist, so which ones work cannot be told. The ticks are unchanged.":
+    "这个端点连不存在的思考档位也接受，所以分辨不出哪些档位真的有效。勾选保持不变。",
+  "Every thinking setting was refused, so none is sent.":
+    "所有思考档位都被拒绝了，所以不发送思考设置。",
+  "Every thinking setting was refused, and so was a request without one. The ticks are unchanged.":
+    "所有思考档位都被拒绝了，不带思考设置的请求也被拒绝了。勾选保持不变。",
+  "Takes {tiers}.":
+    "支持：{tiers}。",
+  "Refuses {tiers}.":
+    "不支持：{tiers}。",
+  "No answer for {tiers} (busy, rate limited or too slow), so those ticks are unchanged. Check again later.":
+    "{tiers} 没有得到回答（服务器忙、被限流或太慢），这些勾选保持不变。稍后再检查一次。",
+  "Reads figures, except at {tiers} (left unticked).":
+    "能看图，但在 {tiers} 下看不了（已取消勾选）。",
+  "Reads figures.":
+    "能看图。",
+  "Does not read figures.":
+    "看不了图。",
+  "Whether it reads figures could not be told.":
+    "没能判断它能不能看图。",
 
   // packages/agent-llm/src/verifyKey.ts
   "{provider} said: “{detail}”":

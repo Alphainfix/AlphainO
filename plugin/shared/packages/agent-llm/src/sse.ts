@@ -467,9 +467,20 @@ interface PartialToolCall {
  * per-index state and announce the call the moment both fields are known,
  * wherever they came from. A call whose `id` never arrives is announced when
  * the stream ends (`announceRemaining`), under the id `finalize` gives it.
+ *
+ * A fragment without an `index` is placed by its `id` instead, and failing
+ * that it continues the call before it (`slotWithoutIndex`); a later entry of
+ * the same chunk starts a call of its own. Gemini's OpenAI-compatible endpoint
+ * sends each of a turn's parallel calls whole, in a chunk of its own, with an
+ * id and no index: read by position, every one of them would land at index 0
+ * and merge into a single call (`read_documentget_metadata`).
  */
 export class ToolCallAssembler {
     private readonly byIndex = new Map<number, PartialToolCall>();
+    /** The same calls by the id their provider gave them. */
+    private readonly byId = new Map<string, PartialToolCall>();
+    /** The call the previous fragment went to. */
+    private last: PartialToolCall | null = null;
     /**
      * Keeps synthesised ids unique across turns: the UI and the replayed
      * history both key tool results by id, so two turns that each made an
@@ -486,6 +497,37 @@ export class ToolCallAssembler {
         return slot;
     }
 
+    /** A new call, ordered after every call so far. */
+    private nextSlot(): PartialToolCall {
+        return this.slot(this.byIndex.size === 0 ? 0 : Math.max(...this.byIndex.keys()) + 1);
+    }
+
+    /**
+     * The call a fragment without an index belongs to: the call with its id,
+     * else the call before it, unless the fragment plainly starts another — it
+     * is a later entry of the same chunk, it names a tool and brings a
+     * different id, or it names a tool after the call before it has complete
+     * arguments. A name repeated with no arguments, or only whitespace, as some
+     * providers send on every chunk, is still the same call.
+     */
+    private slotWithoutIndex(fragment: {
+        id?: string | null;
+        name?: string | null;
+        argumentsDelta?: string | null;
+        laterInChunk?: boolean;
+    }): PartialToolCall {
+        const known = fragment.id ? this.byId.get(fragment.id) : undefined;
+        if (known) return known;
+        const last = this.last;
+        if (!last || fragment.laterInChunk) return this.nextSlot();
+        if (fragment.name) {
+            if (fragment.id && last.id && fragment.id !== last.id) return this.nextSlot();
+            const repeat = fragment.name === last.name && !fragment.argumentsDelta?.trim();
+            if (last.name && !repeat && isWholeObject(last.argumentsJson)) return this.nextSlot();
+        }
+        return last;
+    }
+
     private idFor(slot: PartialToolCall): string {
         return slot.id || `call_${slot.index}_${this.idSuffix}`;
     }
@@ -496,22 +538,34 @@ export class ToolCallAssembler {
      * `tool_call_args` per argument fragment.
      */
     ingest(fragment: {
-        index: number;
+        /** The call's position in the turn; absent when the provider leaves it out. */
+        index?: number;
+        /** Not the first entry of its chunk: without an index, a call of its own unless its id is known. */
+        laterInChunk?: boolean;
         id?: string | null;
         name?: string | null;
         argumentsDelta?: string | null;
         extraContent?: unknown;
     }): StreamEvent[] {
-        const slot = this.slot(fragment.index);
+        const slot = Number.isInteger(fragment.index)
+            ? this.slot(fragment.index as number)
+            : this.slotWithoutIndex(fragment);
+        this.last = slot;
         const events: StreamEvent[] = [];
 
+        // Each call keeps what came with it: of Gemini's parallel calls only
+        // the first carries a thought signature, and it goes back on that one.
         if (fragment.extraContent && typeof fragment.extraContent === 'object' && !Array.isArray(fragment.extraContent)) {
             slot.extraContent = fragment.extraContent as Record<string, unknown>;
         }
 
         // Once announced, the id is what the UI and the loop know the call by,
         // so a provider that sends a different id later cannot split it in two.
-        if (fragment.id && !slot.announced) slot.id = fragment.id;
+        if (fragment.id && !slot.announced && fragment.id !== slot.id) {
+            if (slot.id && this.byId.get(slot.id) === slot) this.byId.delete(slot.id);
+            slot.id = fragment.id;
+            this.byId.set(slot.id, slot);
+        }
         if (fragment.name) {
             // Most providers send the name once. Some repeat the whole name on
             // every chunk, and some re-send it growing; appending either would
@@ -625,6 +679,25 @@ export function parseToolArguments(
     } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
+}
+
+/** Whether text is a complete JSON object, such as a call's finished arguments. */
+function isWholeObject(text: string): boolean {
+    const trimmed = text.trim();
+    return trimmed.startsWith('{') && parseToolArguments(trimmed).ok;
+}
+
+/**
+ * A call's arguments as they are sent back with it: as the model wrote them
+ * when they are a JSON object, else an empty object. Gemini's endpoint refuses
+ * a whole request whose history holds arguments that do not parse ("Request
+ * contains an invalid argument"), which would end the run on the call the
+ * model was about to correct; the call's result already says what was wrong.
+ */
+export function replayableArguments(argumentsJson: string): string {
+    // Trimmed as parsed: JavaScript's trim also drops spaces JSON does not allow.
+    const trimmed = argumentsJson.trim();
+    return isWholeObject(trimmed) ? trimmed : '{}';
 }
 
 /** Closing brackets for a stack of open ones, innermost first. */
@@ -875,12 +948,12 @@ function decodeOpenAIChunk(parsed: any, assembler: ToolCallAssembler, label?: st
         if (Array.isArray(delta.tool_calls)) {
             for (const [position, call] of delta.tool_calls.entries()) {
                 // `index` is required by the spec but missing from some
-                // compatible providers; fall back to array position so two
-                // parallel calls in one chunk do not collapse into one slot.
-                const index = typeof call?.index === 'number' ? call.index : position;
+                // compatible providers (Gemini's among them); the assembler
+                // then tells the calls apart by id and by place in the chunk.
                 events.push(
                     ...assembler.ingest({
-                        index,
+                        index: Number.isInteger(call?.index) ? call.index : undefined,
+                        laterInChunk: position > 0,
                         id: call?.id,
                         name: call?.function?.name,
                         argumentsDelta: call?.function?.arguments,

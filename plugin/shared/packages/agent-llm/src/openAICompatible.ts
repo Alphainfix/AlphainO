@@ -18,9 +18,11 @@ import {
     describeErrorBody,
     describeWait,
     parseSseStream,
+    replayableArguments,
     untilAborted,
 } from './sse';
 import { contentToText, hasImageParts, toDataUrl } from './types';
+import { getPref } from './prefs';
 import type {
     ChatMessage,
     ChatProvider,
@@ -220,9 +222,9 @@ export function toOpenAIMessages(
                     type: 'function' as const,
                     function: {
                         name: call.name,
-                        // A zero-arg call streams nothing; the API requires valid
-                        // JSON here, so send an empty object rather than "".
-                        arguments: call.argumentsJson || '{}',
+                        // Always a JSON object: a zero-arg call streams nothing,
+                        // and arguments that do not parse can refuse the request.
+                        arguments: replayableArguments(call.argumentsJson),
                     },
                     // Gemini's thought signature, returned exactly as it came.
                     ...(call.extraContent ? { extra_content: call.extraContent } : {}),
@@ -350,7 +352,7 @@ export function toResponsesInput(
                         call_id: call.id,
                         name: call.name,
                         // A zero-arg call streams nothing; the API wants JSON.
-                        arguments: call.argumentsJson || '{}',
+                        arguments: replayableArguments(call.argumentsJson),
                     });
                 }
             }
@@ -759,15 +761,16 @@ export function takesOpenAIReasoningEffort(model: string): boolean {
 
 /**
  * Respellings for the OpenAI models that refuse a tier. `none` arrived with
- * gpt-5.1, and GPT-6 takes it; the o-series, gpt-6-astra and gpt-6.1-sol
+ * gpt-5.1, and GPT-6 takes it; the o-series, gpt-6-astra and Sol from 6.1 on
  * refuse it and start at `low` (6.1 Sol answered so on 2026-10-28: "Supported
- * values are: 'low', 'medium', 'high', 'xhigh', and 'max'"), and the first
- * gpt-5 models' least is `minimal`.
+ * values are: 'low', 'medium', 'high', 'xhigh', and 'max'"; 6.2 Sol's model
+ * page says the API rejects `none`), and the first gpt-5 models' least is
+ * `minimal`.
  */
 export function openAIReasoningEffortAliases(model: string): Record<string, string> {
     // The `-pro` models think at `high` and nothing less.
     if (/-pro(-|$)/.test(model)) return { none: 'high', low: 'high', medium: 'high' };
-    if (/^o\d/.test(model) || /-astra\b/.test(model) || /^gpt-6\.1-sol\b/.test(model) || /-codex/.test(model)) return { none: 'low' };
+    if (/^o\d/.test(model) || /-astra\b/.test(model) || /^gpt-6\.\d+-sol\b/.test(model) || /-codex/.test(model)) return { none: 'low' };
     // With or without a snapshot date: gpt-5-mini-2025-08-07.
     if (/^gpt-5(-mini|-nano)?(-\d{4}-\d{2}-\d{2})?$/.test(model)) return { none: 'minimal' };
     return {};
@@ -861,6 +864,11 @@ export const PROVIDER_PRESETS = {
      * `reasoning_effort` as DeepSeek's API does, and like it they accept a
      * history whose assistant turns carry no `reasoning_content`.
      *
+     * GLM 5.4 and MiniMax M4, from the live `/v1/models`, were checked with
+     * tools on 2026-12-16: both read images; GLM 5.4 takes low, high and max
+     * and refuses the other tiers; MiniMax M4 accepts every tier and refuses
+     * more than 262,144 output tokens.
+     *
      * The service can be slow to start a reply when one of its upstreams is
      * struggling — first words 80 s and more were seen on 2026-11-05 — so the
      * response window is wider than the hosted default.
@@ -869,7 +877,10 @@ export const PROVIDER_PRESETS = {
         label: 'OpenCode Go',
         baseUrl: 'https://opencode.ai/inference/go/openai/v1',
         defaultModel: 'deepseek-v4.1-flash',
-        models: ['deepseek-v4.1-flash', 'glm-5.3-flash', 'kimi-k3.1-pro', 'minimax-m3.1-flash', 'deepseek-v4-pro', 'glm-5.3'],
+        models: [
+            'deepseek-v4.1-flash', 'glm-5.3-flash', 'glm-5.4', 'kimi-k3.1-pro', 'minimax-m4', 'minimax-m3.1-flash',
+            'deepseek-v4-pro', 'glm-5.3',
+        ],
         wireFormat: 'openai' as WireFormat,
         supportsVision: true,
         textOnlyModels: ['deepseek-v4-pro', 'glm-5.3'] as readonly string[],
@@ -877,12 +888,18 @@ export const PROVIDER_PRESETS = {
         defaultMaxTokens: 32_000,
         maxOutputTokens: 131_072,
         maxOutputTokensByModel: (model: string) =>
-            model.startsWith('deepseek-') ? 384_000 : model.startsWith('minimax-m3.1') ? 512_000 : 131_072,
+            model.startsWith('deepseek-')
+                ? 384_000
+                : model.startsWith('minimax-m3.1')
+                    ? 512_000
+                    : model.startsWith('minimax-m4')
+                        ? 262_144
+                        : 131_072,
         supportsReasoningEffort: true,
         reasoningEffortAliasesByModel: (model: string) =>
             (model === 'deepseek-v4-pro'
                 ? { none: 'high', low: 'high', medium: 'high' }
-                : model.startsWith('minimax-m3.1')
+                : model.startsWith('minimax-')
                     ? { none: 'low' }
                     : { none: 'low', medium: 'high' }) as Record<string, string>,
         streamTimeouts: { responseMs: 300_000, idleMs: PATIENT_STREAM_TIMEOUTS.idleMs } as StreamTimeouts,
@@ -911,12 +928,15 @@ export const PROVIDER_PRESETS = {
         defaultModel: 'z-ai/glm-5.3-flash',
         /*
          * `deepseek/deepseek-v4.1-flash` replaced `deepseek/deepseek-v4-flash`
-         * on 2026-09-10: OpenRouter's roster lists it with text+image input,
-         * 1,048,576 context, $0.15/M in · $0.60/M out. Being multimodal it
-         * needs no `textOnlyModels` entry; a stored preference naming the old
-         * id resolves to it (RETIRED_OPENROUTER_MODELS).
+         * on 2026-09-10 and stays on that September build; DeepSeek's December
+         * build is listed as `deepseek/deepseek-v4.1-flash-1214`: text+image
+         * input, 1,048,576 context, $0.15/M in · $0.60/M out, tools and every
+         * tier from `none` to `max` (checked 2026-12-16). Being multimodal it
+         * needs no `textOnlyModels` entry. A stored preference naming
+         * `deepseek/deepseek-v4-flash` resolves to the September build
+         * (RETIRED_OPENROUTER_MODELS), which is still served.
          */
-        models: ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash'],
+        models: ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1214'],
         wireFormat: 'openai' as WireFormat,
         supportsVision: true,
         textOnlyModels: [] as readonly string[],
@@ -959,12 +979,16 @@ export const PROVIDER_PRESETS = {
      * only `enabled`), and no `thinking` object is sent: its other field,
      * `clear_thinking`, only governs whether *replayed* reasoning_content in
      * the history is used, and this client never sends reasoning back.
+     *
+     * `glm-5.4` is the flagship, at ten times 5.3 Flash's price (¥8 / ¥28 per
+     * million against ¥0.8 / ¥2.8): same context and output limit, reads
+     * images, and took tools at low, high and max on 2026-12-16.
      */
     zhipu: {
         label: 'Zhipu GLM',
         baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
         defaultModel: 'glm-5.3-flash',
-        models: ['glm-5.3-flash'],
+        models: ['glm-5.3-flash', 'glm-5.4'],
         wireFormat: 'openai' as WireFormat,
         supportsVision: true,
         imagesInToolResults: false,
@@ -993,43 +1017,50 @@ export const PROVIDER_PRESETS = {
      * key from Google AI Studio as a bearer token. The same key serves the
      * Gemini Embedding option for topic search.
      *
-     * Verified live on 2026-10-23 with this client's own request shape
-     * (streamed, `tool_choice`, tool results carrying `name`, an assistant
-     * turn of calls with `content: null`): all three models call tools and
-     * read images in a user message. Every tool call comes with the model's
-     * thought signature in `extra_content`, and the next request of the same
-     * turn must send it back or the API refuses it ("Function call is missing
-     * a thought_signature"); of parallel calls only the first carries one. A
-     * finished earlier turn replayed without signatures is accepted. A turn
-     * that called a tool ends with `finish_reason: "stop"`.
+     * Verified live with this client's own request shape (streamed,
+     * `tool_choice`, tool results carrying `name`, an assistant turn of calls
+     * with `content: null`): 3.8 Flash and 3.5 Flash-Lite on 2026-10-23,
+     * 4 Hydrogen and 4 Carbon on 2026-12-16. All call tools and read images
+     * in a user message. Every tool call comes with the model's thought
+     * signature in `extra_content`, and the next request of the same turn must
+     * send it back or the API refuses it ("Function call is missing a
+     * thought_signature"); of parallel calls only the first carries one, and
+     * each arrives whole in its own chunk with no `index`. A finished earlier
+     * turn replayed without signatures is accepted. A turn that called a tool
+     * ends with `finish_reason: "stop"`.
      *
-     * Efforts: 3.8 Flash and 4 Argon take none, low, medium and high and
-     * refuse `minimal`; 3.5 Flash-Lite refuses `none` once tools are offered
-     * ("Request contains an invalid argument") and takes `minimal`. Thinking
-     * is never quite off on these models: `none` still spends a few dozen
-     * tokens, counted in `total_tokens` but not in `completion_tokens`.
+     * Efforts: 3.8 Flash and 4 Carbon take none, low, medium and high and
+     * refuse `minimal`; 4 Hydrogen and 4 Neon take xhigh as well; 3.5
+     * Flash-Lite refuses `none` once tools are offered ("Request contains an
+     * invalid argument") and takes `minimal`. Thinking is never quite off on
+     * these models: `none` still spends a few dozen tokens, counted in
+     * `total_tokens` but not in `completion_tokens`.
      *
-     * Prices per million tokens, paid tier (ai.google.dev/gemini-api/docs/pricing,
-     * 2026-10-22): 3.8 Flash $0.75 in / $3.75 out until 2026-12-31, then
-     * $1.50 / $7.50; 3.5 Flash-Lite $0.30 / $2.50; 4 Argon $2 / $10 until
-     * 2026-11-30, then $4 / $20. The two Flash models have a free tier, with
-     * tight daily limits and on terms that let Google use what is sent to
-     * improve its products; Argon has none.
+     * Prices per million tokens, paid tier (Google's pricing page, read
+     * 2026-12-16): 4 Hydrogen $1.50 in / $7.50 out; 3.8 Flash $0.75 / $3.75
+     * until 2026-12-31, then $1.50 / $7.50; 3.5 Flash-Lite $0.30 / $2.50;
+     * 4 Carbon $4 / $20. Hydrogen and the two Flash models have a free tier,
+     * with tight daily limits and on terms that let Google use what is sent
+     * to improve its products; Carbon has none. Google recommends Hydrogen for
+     * new projects. 4 Argon was retired on 2026-12-15 (RETIRED_BY_PROVIDER).
+     *
+     * models.list names each model `models/<id>`, and the endpoint accepts
+     * either spelling, so the per-model rules below read both.
      */
     google: {
         label: 'Google Gemini',
         baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-        defaultModel: 'gemini-3.8-flash',
-        models: ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-4-argon'],
+        defaultModel: 'gemini-4-hydrogen',
+        models: ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-4-carbon'],
         wireFormat: 'openai' as WireFormat,
         supportsVision: true,
         imagesInToolResults: false,
         // Thinking spends from the answer's budget, as on the other thinking
-        // presets. models.list gives 65,536 output tokens for the Flash models
-        // and 32,768 for Argon.
+        // presets. models.get gives 65,536 output tokens for Hydrogen, Neon
+        // and the Flash models, and 32,768 for Carbon.
         defaultMaxTokens: 32_000,
         maxOutputTokens: 65_536,
-        maxOutputTokensByModel: (model: string) => (model.startsWith('gemini-4-argon') ? 32_768 : 65_536),
+        maxOutputTokensByModel: (model: string) => (/^(models\/)?gemini-4-(carbon|argon)/.test(model) ? 32_768 : 65_536),
         supportsReasoningEffort: true,
         reasoningEffortAliasesByModel: (model: string) =>
             (model.includes('flash-lite') ? { none: 'minimal' } : {}) as Record<string, string>,
@@ -1042,28 +1073,33 @@ export const PROVIDER_PRESETS = {
      * tools only there. gpt-4o and gpt-4.1
      * answer on it too, sent no `reasoning` field.
      *
+     * GPT-6 Luna is OpenAI's cheapest current model ($0.10 in / $0.50 out per
+     * million) and the replacement it names for gpt-4o and gpt-4o-mini, which
+     * shut down on 2027-01-14 (RETIRED_BY_PROVIDER); 6.2 Sol is its everyday
+     * stronger model ($2 / $10). Both read images and take up to 128,000
+     * output tokens.
+     *
      * Thinking summaries are not asked for here: on api.openai.com some
      * organisations must be verified first, and the request would be refused.
      */
     openai: {
         label: 'OpenAI',
         baseUrl: 'https://api.openai.com/v1',
-        defaultModel: 'gpt-4o',
-        models: ['gpt-4o', 'gpt-4o-mini'],
+        defaultModel: 'gpt-6-luna',
+        models: ['gpt-6-luna', 'gpt-6.2-sol'],
         wireFormat: 'openai-responses' as WireFormat,
         // Both listed models read images; without this an attached figure or
         // a scanned PDF was refused for anyone whose only key is OpenAI.
         supportsVision: true,
         imagesInToolResults: false,
-        // The thinking models share this with their reasoning; gpt-4o and
-        // gpt-4o-mini are held to their own 16,384 by the ceiling below.
+        // The thinking models share this with their reasoning.
         defaultMaxTokens: 32_000,
-        maxOutputTokens: 16_384,
+        maxOutputTokens: 128_000,
         /*
-         * Models added from the endpoint's own list are not held to gpt-4o's
-         * ceiling: gpt-4.1 allows 32,768, the o-series 100,000, gpt-5 and later
-         * 128,000. Anything unrecognised keeps the 16,384 every current chat
-         * model accepts.
+         * Each model is held to its own ceiling: gpt-4.1 allows 32,768, the
+         * o-series 100,000, gpt-5 and later 128,000. Anything unrecognised
+         * (gpt-4o among them) keeps the 16,384 every current chat model
+         * accepts.
          */
         maxOutputTokensByModel: openAIOutputCeiling,
         // Used only if the address turns out to have no /responses.
@@ -1136,6 +1172,21 @@ export const RETIRED_MODELS: Record<string, string> = {
 };
 
 /**
+ * Ids one provider has retired, or has dated for shutdown, mapped to the
+ * successor that provider names. Unlike RETIRED_MODELS these apply only to
+ * that provider at its own address: a proxy, a gateway or an endpoint the
+ * user added may still serve the old id, so a preset pointed elsewhere, or a
+ * catalogue of the user's that lists the id, keeps it (`keptByUserSettings`).
+ * OpenAI shuts gpt-4o and gpt-4o-mini down on 2027-01-14 and names gpt-6-luna
+ * as their replacement; Google has routed gemini-4-argon to gemini-4-carbon
+ * since 2026-12-15 and refuses it for new projects.
+ */
+export const RETIRED_BY_PROVIDER: Record<string, Record<string, string>> = {
+    openai: { 'gpt-4o': 'gpt-6-luna', 'gpt-4o-mini': 'gpt-6-luna' },
+    google: { 'gemini-4-argon': 'gemini-4-carbon', 'models/gemini-4-argon': 'gemini-4-carbon' },
+};
+
+/**
  * Preset ids that were folded into another preset. `deepseek-vision` existed
  * because DeepSeek's vision model needed its own message shape; the current
  * DeepSeek model reads images under the plain preset.
@@ -1156,8 +1207,38 @@ export function retireChoice(provider: string, model: string): { provider: strin
     const nextProvider = RETIRED_PROVIDERS[provider] ?? provider;
     const catalogue = (PROVIDER_PRESETS as Record<string, { models?: readonly string[] }>)[nextProvider]?.models;
     if (catalogue?.includes(model)) return { provider: nextProvider, model };
-    const nextModel = RETIRED_MODELS[model] ?? model;
+    const successor = RETIRED_BY_PROVIDER[nextProvider]?.[model];
+    const providerRetired = successor !== undefined && !keptByUserSettings(nextProvider, model) ? successor : undefined;
+    const nextModel = providerRetired ?? RETIRED_MODELS[model] ?? model;
     return { provider: nextProvider, model: nextModel };
+}
+
+/**
+ * Whether the user's settings keep a provider's own retirement off a model:
+ * the preset points at another address (an override, or the global address
+ * older versions kept before it is moved onto the preset), or the user's own
+ * catalogue for the preset lists the id. Read from the stored preferences as
+ * `providerOverrides` writes them.
+ */
+function keptByUserSettings(provider: string, model: string): boolean {
+    try {
+        const legacy = getPref('llmBaseUrl');
+        if (typeof legacy === 'string' && legacy.trim()) return true;
+        const raw = getPref('providerOverrides');
+        const all: unknown = typeof raw === 'string' && raw ? JSON.parse(raw) : null;
+        const own = all && typeof all === 'object' && !Array.isArray(all) ? (all as Record<string, unknown>)[provider] : null;
+        if (!own || typeof own !== 'object') return false;
+        const { baseUrl, models } = own as { baseUrl?: unknown; models?: unknown };
+        const address = typeof baseUrl === 'string' ? baseUrl.trim().replace(/\/+$/, '') : '';
+        const presetAddress = (PROVIDER_PRESETS as Record<string, { baseUrl?: string }>)[provider]?.baseUrl;
+        if (address && address !== presetAddress) return true;
+        return Array.isArray(models) && models.some((entry) => {
+            const id = typeof entry === 'string' ? entry : (entry as { id?: unknown } | null)?.id;
+            return typeof id === 'string' && id.trim() === model;
+        });
+    } catch {
+        return false;
+    }
 }
 
 /**
@@ -1298,7 +1379,14 @@ export function providerFromPreset(
     overrides: Partial<
         Pick<
             ProviderConfig,
-            'model' | 'baseUrl' | 'maxTokens' | 'temperature' | 'extraBody' | 'supportsReasoningEffort' | 'leastReasoningEffort'
+            | 'model'
+            | 'baseUrl'
+            | 'maxTokens'
+            | 'temperature'
+            | 'extraBody'
+            | 'supportsReasoningEffort'
+            | 'leastReasoningEffort'
+            | 'supportsVision'
         >
     > = {},
 ): OpenAICompatibleProvider {
@@ -1333,7 +1421,8 @@ export function providerFromPreset(
             // rather than dropping the field the endpoint requires.
             extraBody: { ...(preset.extraBody ?? {}), ...(overrides.extraBody ?? {}) },
             imagesInToolResults: preset.imagesInToolResults,
-            supportsVision: presetSupportsVision(id, chosenModel),
+            // A capability check sends its picture whatever is on record.
+            supportsVision: overrides.supportsVision ?? presetSupportsVision(id, chosenModel),
             // The model's own list of tiers, when the caller resolved one (the
             // user may have changed it), else what the preset knows.
             ...(overrides.supportsReasoningEffort !== undefined

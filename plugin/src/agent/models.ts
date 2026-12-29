@@ -13,7 +13,7 @@ import {
     saveModelChoice,
     type ModelChoiceSources,
 } from '@beaver/agent-llm/modelChoices';
-import { modelThinkingTiers } from '@beaver/agent-llm/modelTuning';
+import { modelBlindTiers, modelThinkingTiers } from '@beaver/agent-llm/modelTuning';
 import { isThinkingTier, nearestTier, type ThinkingTier } from '@beaver/agent-llm/thinkingTiers';
 import type { ProviderPresetId } from '@beaver/agent-llm/openAICompatible';
 import type { PrefStore } from '../settings';
@@ -71,6 +71,11 @@ export function chooseModel(model: ModelConfig): void {
 /** The thinking tiers a model takes, in order; empty for one that takes none. */
 export function thinkingTiersFor(model: ModelConfig | null): ThinkingTier[] {
     return model ? modelThinkingTiers(String(model.provider), model.snapshot ?? '') : [];
+}
+
+/** Tiers at which a Check found the model blind to pictures while it read them at others; empty when none. */
+export function blindTiersFor(model: ModelConfig | null): ThinkingTier[] {
+    return model ? modelBlindTiers(String(model.provider), model.snapshot ?? '') : [];
 }
 
 /** The thinking setting (one for every model), as stored. */

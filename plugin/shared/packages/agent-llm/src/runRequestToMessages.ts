@@ -10,6 +10,7 @@
  * Pure: shapes in, shapes out, no Zotero and no network.
  */
 
+import { parseToolArguments } from './sse';
 import type { ChatMessage, ToolResultMessage } from './types';
 
 // ---------------------------------------------------------------------------
@@ -30,6 +31,11 @@ interface PromptLike {
     custom_instructions?: string;
     attachments?: Array<Record<string, any>>;
     application_state?: Record<string, any>;
+    /**
+     * The Sources set in the composer: `libraries`, `collections` and `tags`,
+     * each a list or null. The library searches keep to them.
+     */
+    filters?: Record<string, any>;
     /** Where the question came from; a selection question wants a short answer. */
     origin?: { kind?: string } & Record<string, any>;
 }
@@ -284,8 +290,54 @@ export interface BuildMessagesOptions {
 
 /** Replayed tool results older than the detail window are clipped to this. */
 const PRUNED_TOOL_RESULT_CHARS = 200;
-/** Replayed tool-call arguments older than the detail window are clipped to this. */
+/** Replayed tool-call arguments older than the detail window are clipped to about this. */
 const PRUNED_TOOL_ARGS_CHARS = 300;
+/** What a clipped call keeps of each long string, and of each long list. */
+const PRUNED_ARG_STRING_CHARS = 120;
+const PRUNED_ARG_LIST_ITEMS = 8;
+
+/**
+ * The first `max` UTF-16 code units of `text`, one fewer where the cut would
+ * split a surrogate pair: half a pair is serialized as a lone `\ud835`-style
+ * escape that a strict endpoint may refuse.
+ */
+function headOf(text: string, max: number): string {
+    if (text.length <= max) return text;
+    const last = text.charCodeAt(max - 1);
+    return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
+function clipArgument(value: unknown): unknown {
+    if (typeof value === 'string') {
+        return value.length > PRUNED_ARG_STRING_CHARS ? `${headOf(value, PRUNED_ARG_STRING_CHARS)}…[trimmed]` : value;
+    }
+    if (Array.isArray(value)) {
+        const kept = value.slice(0, PRUNED_ARG_LIST_ITEMS).map(clipArgument);
+        return value.length > PRUNED_ARG_LIST_ITEMS
+            ? [...kept, `…[${value.length - PRUNED_ARG_LIST_ITEMS} more trimmed]`]
+            : kept;
+    }
+    if (value && typeof value === 'object') {
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, clipArgument(item)]));
+    }
+    return value;
+}
+
+/**
+ * An old call's arguments, shortened. They stay a JSON object, because Gemini
+ * refuses a whole request whose history holds arguments that do not parse:
+ * long strings and lists lose their tails, and arguments that still run long,
+ * or never parsed, keep the start of their text under `trimmed`.
+ */
+function clipToolArguments(argumentsJson: string): string {
+    if (argumentsJson.length <= PRUNED_TOOL_ARGS_CHARS) return argumentsJson;
+    const parsed = parseToolArguments(argumentsJson);
+    if (parsed.ok) {
+        const clipped = JSON.stringify(clipArgument(parsed.value));
+        if (clipped.length <= 2 * PRUNED_TOOL_ARGS_CHARS) return clipped;
+    }
+    return JSON.stringify({ trimmed: `${headOf(argumentsJson, PRUNED_TOOL_ARGS_CHARS)}…[trimmed]` });
+}
 
 /**
  * Shrink one old run's messages: long tool-call arguments and oversized tool
@@ -299,13 +351,13 @@ function pruneToolDetail(messages: ChatMessage[]): ChatMessage[] {
             && message.content.length > PRUNED_TOOL_RESULT_CHARS) {
             return {
                 ...message,
-                content: `${message.content.slice(0, PRUNED_TOOL_RESULT_CHARS)}…[trimmed]`,
+                content: `${headOf(message.content, PRUNED_TOOL_RESULT_CHARS)}…[trimmed]`,
             };
         }
         if (message.role === 'assistant' && message.toolCalls?.length) {
             const clipped = message.toolCalls.map((call) =>
                 call.argumentsJson && call.argumentsJson.length > PRUNED_TOOL_ARGS_CHARS
-                    ? { ...call, argumentsJson: `${call.argumentsJson.slice(0, PRUNED_TOOL_ARGS_CHARS)}…[trimmed]` }
+                    ? { ...call, argumentsJson: clipToolArguments(call.argumentsJson) }
                     : call,
             );
             return { ...message, toolCalls: clipped };
@@ -436,7 +488,7 @@ function annotationLine(attachment: any): string | null {
 
     const page = attachment.page_label ? `p.${attachment.page_label}` : null;
     const clipped = text.length > MAX_QUOTED_ANNOTATION
-        ? `${text.slice(0, MAX_QUOTED_ANNOTATION)}…`
+        ? `${headOf(text, MAX_QUOTED_ANNOTATION)}…`
         : text;
 
     const parts = [kind === 'note' ? 'Note' : 'Highlight'];
@@ -448,6 +500,11 @@ function annotationLine(attachment: any): string | null {
 
 /** The id an attachment is named by in the preamble, and passed to tools as. */
 function attachmentId(attachment: any): string | null {
+    // A file attached from the user's computer (a pasted screenshot, a PDF
+    // dragged in) is not a library item; the reading tools open it by this id.
+    if (attachment?.type === 'external_file' && typeof attachment.ext_key === 'string' && attachment.ext_key) {
+        return `ext-${attachment.ext_key}`;
+    }
     return (
         attachment?.attachment_id ??
         attachment?.item_id ??
@@ -509,6 +566,10 @@ function isImageAttachment(attachment: any): boolean {
 
 /** One attachment's line in the preamble. */
 function attachmentEntry(attachment: any): string {
+    if (attachment?.type === 'collection') {
+        const collection = collectionEntry(attachment);
+        if (collection) return `- ${collection}`;
+    }
     const id = attachmentId(attachment);
 
     /*
@@ -529,6 +590,63 @@ function attachmentEntry(attachment: any): string {
     if (!isImageAttachment(attachment)) return `- ${name}${id ? ` [${id}]` : ''}`;
     return `- ${name}${id ? ` [${id}]` : ''} — an image`
         + (region ? `, boxed on page ${region.page} of [${region.attachmentId}]` : '');
+}
+
+/**
+ * One collection, named the way `list_items` takes it.
+ *
+ * The key is given bare, as `collection_key`: written like an item id
+ * (`u-KEY`), it reads as a paper to open. `item_count` counts only the
+ * collection's own items, so the subcollections are named beside it — a
+ * parent reading "0 items" is not empty.
+ */
+function collectionEntry(entry: Record<string, any> | null | undefined): string | null {
+    const key = entry?.collection_key ?? entry?.zotero_key;
+    if (typeof key !== 'string' || !key) return null;
+    const name = typeof entry?.name === 'string' && entry.name ? `"${entry.name}"` : '(unnamed)';
+    const counts: string[] = [];
+    if (typeof entry?.item_count === 'number') {
+        counts.push(`${entry.item_count} item${entry.item_count === 1 ? '' : 's'}`);
+    }
+    if (typeof entry?.subcollection_count === 'number' && entry.subcollection_count > 0) {
+        counts.push(`${entry.subcollection_count} subcollection${entry.subcollection_count === 1 ? '' : 's'}`);
+    }
+    return `collection ${name} — collection_key ${key}${counts.length > 0 ? `, ${counts.join(', ')}` : ''}`;
+}
+
+/** The collections selected in the library pane when the question was asked, each named once. */
+function selectedCollectionEntries(state: Record<string, any> | undefined): string[] {
+    const listed = Array.isArray(state?.current_collections)
+        ? state!.current_collections
+        : (state?.current_collection ? [state.current_collection] : []);
+    const seen = new Set<string>();
+    const entries: string[] = [];
+    for (const collection of listed) {
+        const entry = collectionEntry(collection);
+        const key = String(collection?.collection_key ?? collection?.zotero_key ?? '');
+        if (!entry || seen.has(key)) continue;
+        seen.add(key);
+        entries.push(entry);
+    }
+    return entries;
+}
+
+/** The Sources set for the question, in the order the composer lists them. */
+function sourceEntries(filters: Record<string, any> | undefined): string[] {
+    const entries: string[] = [];
+    for (const library of Array.isArray(filters?.libraries) ? filters!.libraries : []) {
+        if (typeof library?.library_id !== 'number') continue;
+        const name = typeof library.name === 'string' && library.name ? `"${library.name}"` : '(unnamed)';
+        entries.push(`library ${name} — library_id ${library.library_id}`);
+    }
+    for (const collection of Array.isArray(filters?.collections) ? filters!.collections : []) {
+        const entry = collectionEntry(collection);
+        if (entry) entries.push(entry);
+    }
+    for (const tag of Array.isArray(filters?.tags) ? filters!.tags : []) {
+        if (typeof tag?.tag === 'string' && tag.tag) entries.push(`tag "${tag.tag}"`);
+    }
+    return entries;
 }
 
 /**
@@ -682,7 +800,7 @@ export function describePromptContext(prompt: PromptLike): string | null {
             const trimmed = selectionText.trim();
             const passage =
                 trimmed.length > MAX_SELECTION_CHARS
-                    ? `${trimmed.slice(0, MAX_SELECTION_CHARS)}…`
+                    ? `${headOf(trimmed, MAX_SELECTION_CHARS)}…`
                     : trimmed;
             lines.push(
                 passagePage !== null
@@ -691,6 +809,42 @@ export function describePromptContext(prompt: PromptLike): string | null {
             );
             lines.push(`"""\n${passage}\n"""`);
         }
+    }
+
+    /*
+     * The collections selected in the library pane, which is what "this
+     * collection" means to the user. Without them the model is asked about a
+     * collection it was never told of, and asks back which one.
+     */
+    const selected = selectedCollectionEntries(prompt.application_state);
+    if (selected.length > 0) {
+        lines.push(
+            selected.length === 1
+                ? 'Selected in the library, which is what "this collection" refers to:'
+                : 'Selected in the library, which is what "these collections" refers to:',
+        );
+        lines.push(...selected.map((entry) => `- ${entry}`));
+    }
+
+    /*
+     * The Sources set for the question. The library searches keep to them on
+     * their own; this is so the model knows the answer covers them and not the
+     * whole library, and knows how to look further when the user asks.
+     */
+    const sources = sourceEntries(prompt.filters);
+    if (sources.length > 0) {
+        lines.push(
+            'The user set these Sources for this chat. Searches of the library cover only them; pass '
+            + '`whole_library: true` to a search only when the user asks to look beyond them:',
+        );
+        lines.push(...sources.map((entry) => `- ${entry}`));
+    }
+
+    const collectionNamed = selected.length > 0
+        || sources.some((entry) => entry.startsWith('collection '))
+        || attachments.some((attachment) => attachment?.type === 'collection' && collectionEntry(attachment));
+    if (collectionNamed) {
+        lines.push('`list_items` with a collection_key lists what is in that collection.');
     }
 
     return lines.length > 0 ? lines.join('\n') : null;

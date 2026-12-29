@@ -5,10 +5,11 @@
  * where is it, what key opens it, which models does it serve. A card reads as
  * a row until it is edited; edited, it shows the key, an optional address, and
  * the model catalogue — rows of id and display name, each openable for what a
- * list cannot tell us: does it read images (with a Check that asks the
- * endpoint), which thinking tiers it takes, how large its context window is,
- * and the most one answer may use. A built-in model starts from what its
- * preset knows; a hand-added one knows only what it is told. Save writes the
+ * list cannot tell us: does it read images, which thinking tiers it takes (a
+ * Check asks the endpoint both, and runs by itself when a model is added), how
+ * large its context window is, and the most one answer may use. A built-in
+ * model starts from what its preset knows; a hand-added one knows only what it
+ * is told, and what its Check finds. Save writes the
  * draft; Cancel drops it. A built-in card's new key is the exception, because
  * some vendors show a key only once: it is kept as soon as a Test succeeds
  * with it, and when the card closes any way other than Cancel — unless its
@@ -41,7 +42,14 @@ import {
 
 import { PROVIDER_PRESETS, presetSupportsVision, retireChoice, type ProviderPresetId } from '@beaver/agent-llm/openAICompatible';
 import { verifyChatProvider, verifyCustomEndpoint, type VerifyResult } from '@beaver/agent-llm/verifyKey';
-import { probeVision, type VisionProbeVerdict } from '@beaver/agent-llm/visionProbe';
+import type { VisionProbeVerdict } from '@beaver/agent-llm/visionProbe';
+import {
+    checkThinkingTiers,
+    describeTierCheck,
+    outcomeOfTierCheck,
+    type TierCheckResult,
+    type TierCheckTarget,
+} from '@beaver/agent-llm/tierCheck';
 import { fetchModelIds } from '@beaver/agent-llm/listModels';
 import {
     currentEndpointId,
@@ -72,6 +80,7 @@ import { VENDORS, type KeyPrefName, type Vendor } from '@beaver/agent-llm/vendor
 import { OllamaGuide } from './OllamaGuide';
 import { SectionDescription, SectionHeader, SettingsGroup } from './SettingsElements';
 import { useModelsVersion, useSettingsHost, whenConfirmed, type OllamaStatus, type SettingsHost } from './host';
+import { useTierCheckSession, type TierCheckSession } from './tierChecks';
 import { t, tn, tr } from '../i18n';
 
 // ---------------------------------------------------------------------------
@@ -190,11 +199,13 @@ interface CatalogueRow {
     supportsVision?: boolean;
     /** The thinking tiers it takes; undefined means "whatever the provider says". */
     efforts?: ThinkingTier[];
+    /** Tiers at which its Check found it does not read images while it read them at others. */
+    blindTiers?: ThinkingTier[];
     /** Its context window in tokens; undefined means "whatever the provider says". */
     contextWindow?: number;
     /** The most one answer may use; undefined means the provider's default. */
     maxOutputTokens?: number;
-    /** The last Check's sentence, for this session. */
+    /** The last Check's sentences, for this session. */
     checkNote?: string;
 }
 
@@ -206,7 +217,12 @@ interface CatalogueTarget {
     presetId?: ProviderPresetId;
     /** A hand-added endpoint's wire, likewise. */
     wireFormat?: WireFormat;
+    /** A hand-added endpoint's name, for a Check's messages. */
+    label?: string;
 }
+
+/** Which model a row is, for telling its Check apart. */
+const rowKey = (row: CatalogueRow) => JSON.stringify([row.providerId, row.id.trim()]);
 
 /** "272,000": a token count as the settings show it. */
 const tokens = (count: number) => count.toLocaleString('en-US');
@@ -220,6 +236,33 @@ function typedTokens(text: string): number | undefined {
 
 /** The tiers a row offers: its own list, or what applies when it has none. */
 const rowTiers = (row: CatalogueRow, defaults: TuningDefaults): ThinkingTier[] => row.efforts ?? defaults.efforts;
+
+/**
+ * A row with a finished Check's answer: its ticks, its figures switch and the
+ * sentences saying why. A figures verdict the row already has in effect is
+ * left alone, so confirming a preset's answer does not mark its list edited.
+ */
+function withTierCheck(row: CatalogueRow, result: TierCheckResult, readsByDefault: (row: CatalogueRow) => boolean): CatalogueRow {
+    const outcome = outcomeOfTierCheck(result, rowTiers(row, tuningDefaults(row.providerId, row.id.trim())));
+    const vision = outcome.supportsVision;
+    return {
+        ...row,
+        ...(outcome.efforts ? { efforts: outcome.efforts } : {}),
+        ...(outcome.blindTiers ? { blindTiers: outcome.blindTiers } : {}),
+        ...(vision !== undefined && vision !== (row.supportsVision ?? readsByDefault(row)) ? { supportsVision: vision } : {}),
+        checkNote: describeTierCheck(result),
+    };
+}
+
+/** The rows with a finished Check taken into the ones it was for. */
+const takeTierCheck = (
+    rows: CatalogueRow[],
+    providerId: string,
+    model: string,
+    result: TierCheckResult,
+    readsByDefault: (row: CatalogueRow) => boolean,
+): CatalogueRow[] =>
+    rows.map((row) => (row.providerId === providerId && row.id.trim() === model ? withTierCheck(row, result, readsByDefault) : row));
 
 /**
  * A model's thinking tiers, context window and output cap, inside its
@@ -252,6 +295,9 @@ const TuningFields: React.FC<{
                             aria-label={t('{name} takes {value}', { name, value: t(THINKING_TIER_NAMES[tier]) })}
                         />
                         {t(THINKING_TIER_NAMES[tier])}
+                        {row.blindTiers?.includes(tier) && (
+                            <span className="font-color-tertiary">{` · ${t('cannot read figures')}`}</span>
+                        )}
                     </label>
                 ))}
             </div>
@@ -312,6 +358,12 @@ const CatalogueEditor: React.FC<{
     onChange: (rows: CatalogueRow[]) => void;
     /** Where Check and Fetch send their requests. */
     target: CatalogueTarget;
+    /** The card's Checks: they outlive the editor, and the card takes their results. */
+    checks: TierCheckSession;
+    /** Whether a model the user adds is checked at once: the card can reach its endpoint. */
+    autoCheck: boolean;
+    /** Whether a row's model is already in the saved settings; those are checked only when asked. */
+    isSaved: (row: CatalogueRow) => boolean;
     /** Provider id a newly added row gets. */
     newRowProviderId: string;
     /** Whether a row's "reads figures" default comes from a preset. */
@@ -320,26 +372,40 @@ const CatalogueEditor: React.FC<{
     onRestoreDefaults?: () => void;
     current: { provider: string; model: string };
     onUse: (row: CatalogueRow) => void;
-}> = ({ rows, onChange, target, newRowProviderId, defaultVision, customised, onRestoreDefaults, current, onUse }) => {
+}> = ({ rows, onChange, target, checks, autoCheck, isSaved, newRowProviderId, defaultVision, customised, onRestoreDefaults, current, onUse }) => {
     const host = useSettingsHost();
     const [open, setOpen] = useState<Record<number, boolean>>({});
-    const [checks, setChecks] = useState<Record<number, Outcome>>({});
     const [fetched, setFetched] = useState<string[] | null>(null);
     const [fetchState, setFetchState] = useState<Outcome>({ status: 'idle' });
     const [pick, setPick] = useState('');
+    // Models already checked by themselves since the editor opened: leaving a field again does not repeat it.
+    const autoChecked = useRef(new Set<string>());
 
     const update = (index: number, patch: Partial<CatalogueRow>) =>
         onChange(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
 
-    const check = async (index: number) => {
-        const row = rows[index];
-        if (!row?.id.trim() || !target.baseUrl) return;
-        setChecks((prev) => ({ ...prev, [index]: { status: 'busy' } }));
-        // The draft's tiers, not the saved ones: the least of them is what the probe sends.
-        const least = rowTiers(row, tuningDefaults(row.providerId, row.id.trim()))[0];
-        const verdict = await probeVision({ ...target, model: row.id.trim(), leastEffort: least ?? null }, host.fetch);
-        update(index, { supportsVision: verdict.seesImages, checkNote: describeVerdict(verdict) });
-        setChecks((prev) => ({ ...prev, [index]: { status: verdict.seesImages ? 'ok' : 'idle', message: describeVerdict(verdict) } }));
+    /** Ask the endpoint every thinking tier, with the picture, for this row's model. */
+    const check = (row: CatalogueRow) => {
+        const model = row.id.trim();
+        if (!model || !target.baseUrl) return;
+        const request: TierCheckTarget = { ...target, ...(target.presetId ? { presetId: row.providerId as ProviderPresetId } : {}), model };
+        checks.start(row.providerId, model, (signal, onProgress) => checkThinkingTiers(request, host.fetch, { signal, onProgress }));
+    };
+
+    /** Check a model the user just added, once, with its row open to show what the check finds. */
+    const checkAdded = (row: CatalogueRow, index: number) => {
+        const key = rowKey(row);
+        if (!autoCheck || !row.id.trim() || autoChecked.current.has(key)) return;
+        autoChecked.current.add(key);
+        setOpen((prev) => ({ ...prev, [index]: true }));
+        check(row);
+    };
+
+    /** Stop the check running for this row's model, unless another row lists the same model. */
+    const stopFor = (row: CatalogueRow, index: number) => {
+        const model = row.id.trim();
+        if (!model || rows.some((other, i) => i !== index && rowKey(other) === rowKey(row))) return;
+        if (checks.progress(row.providerId, model)) checks.stop(row.providerId, model);
     };
 
     const fetchAll = async () => {
@@ -389,7 +455,11 @@ const CatalogueEditor: React.FC<{
                         variant="outline"
                         style={{ padding: '2px 8px' }}
                         disabled={!pick || rows.some((r) => r.id === pick)}
-                        onClick={() => onChange([...rows, { providerId: newRowProviderId, id: pick, label: '' }])}
+                        onClick={() => {
+                            const row: CatalogueRow = { providerId: newRowProviderId, id: pick, label: '' };
+                            onChange([...rows, row]);
+                            checkAdded(row, rows.length);
+                        }}
                         ariaLabel={t('Add {pick} to the catalogue', { pick })}
                     >
                         {t('Add')}
@@ -401,14 +471,21 @@ const CatalogueEditor: React.FC<{
             {rows.map((row, index) => {
                 const inUse = !!row.id && current.provider === row.providerId && current.model === row.id;
                 const reads = row.supportsVision ?? defaultVision(row);
-                const state = checks[index] ?? { status: 'idle' as Status };
+                const progress = row.id.trim() ? checks.progress(row.providerId, row.id.trim()) : null;
                 return (
                     <div key={`${row.providerId}-${index}`} className="display-flex flex-col gap-1 p-1 border-quinary rounded-md" data-testid="catalogue-row">
                         <div className="display-flex flex-row items-center gap-2">
                             <input
                                 type="text"
                                 value={row.id}
-                                onChange={(e) => update(index, { id: e.target.value.trim() })}
+                                onChange={(e) => {
+                                    const id = e.target.value.trim();
+                                    if (id === row.id.trim()) return update(index, { id });
+                                    // Another model now: what was found for the old one does not apply.
+                                    stopFor(row, index);
+                                    update(index, { id, blindTiers: undefined, checkNote: undefined });
+                                }}
+                                onBlur={() => { if (!isSaved(row)) checkAdded(row, index); }}
                                 placeholder={t('Model id, exactly as the endpoint spells it')}
                                 className="flex-1 p-1 m-0 preference-input text-sm"
                                 aria-label={t('Model id')}
@@ -433,10 +510,30 @@ const CatalogueEditor: React.FC<{
                             <IconButton
                                 icon={DeleteIcon}
                                 variant="ghost-secondary"
-                                onClick={() => onChange(rows.filter((_, i) => i !== index))}
+                                onClick={() => {
+                                    stopFor(row, index);
+                                    autoChecked.current.delete(rowKey(row));
+                                    onChange(rows.filter((_, i) => i !== index));
+                                }}
                                 ariaLabel={row.id ? t('Remove model {name}', { name: row.id }) : t('Remove this row')}
                             />
                         </div>
+                        {progress && (
+                            <div className="display-flex flex-row items-center gap-2 pl-2" role="status">
+                                <Spinner size={12} />
+                                <span className="text-sm font-color-secondary">
+                                    {t('Checking thinking settings and figures… {done}/{total}', { done: progress.done, total: progress.total })}
+                                </span>
+                                <button
+                                    type="button"
+                                    className="bg-transparent border-none p-0 text-sm font-color-secondary cursor-pointer"
+                                    onClick={() => checks.stop(row.providerId, row.id.trim())}
+                                    aria-label={t('Stop checking {id}', { id: row.id })}
+                                >
+                                    {t('Stop')}
+                                </button>
+                            </div>
+                        )}
                         {open[index] && (
                             <div className="display-flex flex-col gap-1 pl-2">
                                 <div className="display-flex flex-row items-center gap-3 flex-wrap">
@@ -451,10 +548,11 @@ const CatalogueEditor: React.FC<{
                                     <Button
                                         variant="outline"
                                         style={{ padding: '2px 6px' }}
-                                        rightIcon={BUTTON_ICON[state.status]}
-                                        onClick={() => void check(index)}
-                                        disabled={state.status === 'busy' || !row.id.trim() || !target.baseUrl}
-                                        ariaLabel={t('Check whether {id} reads figures', { id: row.id })}
+                                        rightIcon={progress ? Spinner : ArrowRightIcon}
+                                        onClick={() => check(row)}
+                                        disabled={!!progress || !row.id.trim() || !target.baseUrl}
+                                        title={t('Asks every thinking setting once, each with a small picture')}
+                                        ariaLabel={t('Check which thinking settings {id} takes and whether it reads figures', { id: row.id })}
                                     >
                                         {t('Check')}
                                     </Button>
@@ -473,9 +571,7 @@ const CatalogueEditor: React.FC<{
                                         </Button>
                                     )}
                                 </div>
-                                {state.message ? <OutcomeLine outcome={state} /> : row.checkNote ? (
-                                    <span className="text-sm font-color-secondary">{row.checkNote}</span>
-                                ) : null}
+                                {row.checkNote && <span className="text-sm font-color-secondary">{row.checkNote}</span>}
                                 <TuningFields
                                     row={row}
                                     defaults={tuningDefaults(row.providerId, row.id.trim())}
@@ -516,6 +612,7 @@ const rowsForVendor = (vendor: Vendor, overrides: ProviderOverrides): CatalogueR
                 label: m.label ?? '',
                 ...(typeof m.supportsVision === 'boolean' ? { supportsVision: m.supportsVision } : {}),
                 ...(tuning?.efforts ? { efforts: tuning.efforts } : {}),
+                ...(tuning?.blindTiers?.length ? { blindTiers: tuning.blindTiers } : {}),
                 ...(tuning?.contextWindow ? { contextWindow: tuning.contextWindow } : {}),
                 ...(tuning?.maxOutputTokens ? { maxOutputTokens: tuning.maxOutputTokens } : {}),
             };
@@ -544,17 +641,30 @@ const sameTiers = (a: readonly string[], b: readonly string[]) => a.length === b
 function tuningToStore(row: CatalogueRow, defaults: TuningDefaults): ModelTuning | null {
     const out: ModelTuning = {
         ...(row.efforts && !sameTiers(row.efforts, defaults.efforts) ? { efforts: row.efforts } : {}),
+        ...(row.blindTiers?.length ? { blindTiers: row.blindTiers } : {}),
         ...(row.contextWindow && row.contextWindow !== defaults.contextWindow ? { contextWindow: row.contextWindow } : {}),
         ...(row.maxOutputTokens ? { maxOutputTokens: row.maxOutputTokens } : {}),
     };
     return Object.keys(out).length > 0 ? out : null;
 }
 
+/** The models a save writes, for the Checks still running to finish into. */
+const savedModels = (rows: CatalogueRow[]): Array<[string, string]> =>
+    rows.filter((row) => row.id.trim()).map((row) => [row.providerId, row.id.trim()]);
+
+/** A built-in model reads figures when its preset says so, until told otherwise. */
+const presetReadsFigures = (row: CatalogueRow) => presetSupportsVision(row.providerId as ProviderPresetId, row.id) === true;
+
+/** A hand-added model reads figures only when told so. */
+const readsNothingByDefault = () => false;
+
 /** `rows`, each with the tuning the same model has in `from`. */
 const keepTuning = (rows: CatalogueRow[], from: CatalogueRow[]): CatalogueRow[] =>
     rows.map((row) => {
         const was = from.find((r) => r.providerId === row.providerId && r.id.trim() === row.id);
-        return was ? { ...row, efforts: was.efforts, contextWindow: was.contextWindow, maxOutputTokens: was.maxOutputTokens } : row;
+        return was
+            ? { ...row, efforts: was.efforts, blindTiers: was.blindTiers, contextWindow: was.contextWindow, maxOutputTokens: was.maxOutputTokens }
+            : row;
     });
 
 const BuiltinProviderCard: React.FC<{
@@ -584,6 +694,8 @@ const BuiltinProviderCard: React.FC<{
     const [test, setTest] = useState<Outcome>({ status: 'idle' });
     const abortRef = useRef<AbortController | null>(null);
     useEffect(() => { if (editing) { setDraft(load()); setTest({ status: 'idle' }); } }, [editing, load]);
+    const checks = useTierCheckSession((providerId, model, result) =>
+        setDraft((d) => ({ ...d, rows: takeTierCheck(d.rows, providerId, model, result, presetReadsFigures) })));
 
     // An empty key field means "keep the stored key": the placeholder says so,
     // and clearing the field by accident must not erase a key some vendors
@@ -622,11 +734,12 @@ const BuiltinProviderCard: React.FC<{
         failedKeyRef.current = '';
         return () => {
             abortRef.current?.abort();
+            checks.drop();
             const key = draftKeyRef.current;
             const failedOverStored = key === failedKeyRef.current && !!readPref(host, vendor.keyPref);
             if (!cancelledRef.current && !failedOverStored) keepNewKey(key);
         };
-    }, [editing, keepNewKey, vendor.keyPref]);
+    }, [editing, keepNewKey, vendor.keyPref, checks]);
     const cancel = () => {
         cancelledRef.current = true;
         onClose();
@@ -665,6 +778,7 @@ const BuiltinProviderCard: React.FC<{
         }
         writeProviderOverrides(overrides);
         host.models.refresh();
+        checks.keep(savedModels(draft.rows), () => host.models.refresh());
         onClose();
     };
 
@@ -793,8 +907,11 @@ const BuiltinProviderCard: React.FC<{
                                 rows={draft.rows}
                                 onChange={(rows) => setDraft({ ...draft, rows })}
                                 target={target}
+                                checks={checks}
+                                autoCheck={!!effectiveKey}
+                                isSaved={(row) => catalogueFor(row.providerId as ProviderPresetId).some((m) => m.id === row.id.trim())}
                                 newRowProviderId={primary}
-                                defaultVision={(row) => presetSupportsVision(row.providerId as ProviderPresetId, row.id) === true}
+                                defaultVision={presetReadsFigures}
                                 customised={customised}
                                 onRestoreDefaults={() => setDraft({ ...draft, rows: keepTuning(rowsForVendor(vendor, {}), draft.rows) })}
                                 current={current}
@@ -828,6 +945,7 @@ const toRows = (endpoint: CustomEndpoint): CatalogueRow[] =>
         label: m.label ?? '',
         supportsVision: m.supportsVision,
         efforts: customModelTiers(m),
+        ...(m.blindTiers?.length ? { blindTiers: m.blindTiers } : {}),
         ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
         ...(m.maxTokens ? { maxOutputTokens: m.maxTokens } : {}),
         ...(m.visionChecked ? { checkNote: describeVerdict({ seesImages: m.visionChecked.seesImages, checkedAt: m.visionChecked.at, detail: m.visionChecked.detail }) } : {}),
@@ -843,6 +961,7 @@ const fromRows = (rows: CatalogueRow[], previous: CustomEndpointModel[]): Custom
             supportsVision: r.supportsVision === true,
             reasoningEffort: efforts.length > 0,
             efforts,
+            ...(r.blindTiers?.length ? { blindTiers: r.blindTiers } : {}),
             ...(r.contextWindow ? { contextWindow: r.contextWindow } : {}),
             ...(r.maxOutputTokens ? { maxTokens: r.maxOutputTokens } : {}),
             ...(r.checkNote && before?.visionChecked && before.supportsVision === r.supportsVision ? { visionChecked: before.visionChecked } : {}),
@@ -865,8 +984,10 @@ const CustomProviderCard: React.FC<{
     const [test, setTest] = useState<Outcome>({ status: 'idle' });
     const abortRef = useRef<AbortController | null>(null);
     useEffect(() => { if (editing) { setDraft({ ...endpoint, rows: toRows(endpoint) }); setTest({ status: 'idle' }); } }, [editing, endpoint]);
-    // A Test still running when the card closes has no one left to report to.
-    useEffect(() => (editing ? () => abortRef.current?.abort() : undefined), [editing]);
+    const checks = useTierCheckSession((providerId, model, result) =>
+        setDraft((d) => ({ ...d, rows: takeTierCheck(d.rows, providerId, model, result, readsNothingByDefault) })));
+    // A Test still running when the card closes has no one left to report to; a Check of an unsaved model neither.
+    useEffect(() => (editing ? () => { abortRef.current?.abort(); checks.drop(); } : undefined), [editing, checks]);
 
     /*
      * The id this endpoint is filed under now, read again whenever the card
@@ -881,6 +1002,7 @@ const CustomProviderCard: React.FC<{
         apiKey: draft.apiKey.trim(),
         authStyle: draft.authStyle,
         wireFormat: draft.wireFormat ?? 'openai',
+        ...(draft.name.trim() ? { label: draft.name.trim() } : {}),
     };
     // The model in use when it is this endpoint's, else its first model.
     const testModel = current.provider === providerId && draft.rows.some((r) => r.id.trim() === current.model)
@@ -905,6 +1027,7 @@ const CustomProviderCard: React.FC<{
         else all.push(next);
         writeCustomEndpoints(all);
         host.models.refresh();
+        checks.keep(savedModels(draft.rows), () => host.models.refresh());
         onSaved(next);
         return next;
     };
@@ -1046,8 +1169,11 @@ const CustomProviderCard: React.FC<{
                         rows={draft.rows}
                         onChange={(rows) => setDraft({ ...draft, rows })}
                         target={target}
+                        checks={checks}
+                        autoCheck={!!draft.baseUrl.trim()}
+                        isSaved={(row) => endpoint.models.some((m) => m.id === row.id.trim())}
                         newRowProviderId={providerId}
-                        defaultVision={() => false}
+                        defaultVision={readsNothingByDefault}
                         current={current}
                         onUse={use}
                     />

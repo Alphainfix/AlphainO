@@ -235,6 +235,8 @@ skills into [`plugin/skills/`](plugin/skills/README.md).
 
 ## Changelog
 
+- **0.0.5** (2026-12-28): Gemini works again in chats that use tools; each provider starts on its current model;
+  adding a model checks which thinking levels it takes and whether it reads pictures at each.
 - **0.0.4** (2026-12-15): in Reading view, a comment's underline stays on its text when a sidebar opens or
   closes; a picture that could not be read for the moment is read again when it is due.
 - **0.0.3** (2026-12-05): ask an agent with @ in a comment or in a note's text, through its inbox or through

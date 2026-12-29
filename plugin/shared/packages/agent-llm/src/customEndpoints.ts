@@ -44,6 +44,8 @@ export interface CustomEndpointModel {
     reasoningEffort: boolean;
     /** The thinking tiers it takes, in scale order; empty sends none. */
     efforts?: ThinkingTier[];
+    /** Tiers at which a check found it does not read images while it read them at others. */
+    blindTiers?: ThinkingTier[];
     /** Its context window in tokens, when the user said. */
     contextWindow?: number;
     /** Output budget per answer, and its ceiling. Defaults to DEFAULT_CUSTOM_MAX_TOKENS. */
@@ -101,6 +103,7 @@ function normalizeModel(raw: unknown): CustomEndpointModel | null {
     const maxTokens = positiveInt(m.maxTokens);
     const contextWindow = positiveInt(m.contextWindow);
     const efforts = normalizeTiers(m.efforts);
+    const blindTiers = normalizeTiers(m.blindTiers);
     const checked = m.visionChecked && typeof m.visionChecked === 'object' ? (m.visionChecked as Record<string, unknown>) : null;
     return {
         id,
@@ -108,6 +111,7 @@ function normalizeModel(raw: unknown): CustomEndpointModel | null {
         supportsVision: m.supportsVision === true,
         reasoningEffort: efforts ? efforts.length > 0 : m.reasoningEffort === true,
         ...(efforts ? { efforts } : {}),
+        ...(blindTiers?.length ? { blindTiers } : {}),
         ...(contextWindow ? { contextWindow } : {}),
         ...(maxTokens ? { maxTokens } : {}),
         ...(checked && typeof checked.at === 'number' && typeof checked.seesImages === 'boolean'

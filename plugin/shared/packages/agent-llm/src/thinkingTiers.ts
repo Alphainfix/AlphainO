@@ -67,6 +67,11 @@ export function nearestTier(wanted: string, tiers: readonly ThinkingTier[]): Thi
 export interface ModelTuning {
     /** The tiers it takes, in scale order; empty means no thinking setting is sent. */
     efforts?: ThinkingTier[];
+    /**
+     * Tiers at which a check found it does not read images while it read them
+     * at others. They start unticked; one ticked again is marked in the menus.
+     */
+    blindTiers?: ThinkingTier[];
     /** Its context window in tokens. */
     contextWindow?: number;
     /** The most output one answer may use; Limits per question can lower it. */
@@ -83,10 +88,12 @@ export function normalizeTuning(raw: unknown): ModelTuning | null {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const t = raw as Record<string, unknown>;
     const efforts = normalizeTiers(t.efforts);
+    const blindTiers = normalizeTiers(t.blindTiers);
     const contextWindow = positiveInt(t.contextWindow);
     const maxOutputTokens = positiveInt(t.maxOutputTokens);
     const out: ModelTuning = {
         ...(efforts ? { efforts } : {}),
+        ...(blindTiers?.length ? { blindTiers } : {}),
         ...(contextWindow ? { contextWindow } : {}),
         ...(maxOutputTokens ? { maxOutputTokens } : {}),
     };

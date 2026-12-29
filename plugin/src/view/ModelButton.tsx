@@ -12,11 +12,21 @@ import { Menu } from 'obsidian';
 import { EFFORT_LABELS, displayNameFor, groupByVendor, rowLabel } from '@beaver/agent-llm/modelChoices';
 import { THINKING_TIER_NAMES } from '@beaver/agent-llm/thinkingTiers';
 import type AlphainOPlugin from '../main';
-import { availableModels, chooseModel, selectedModel, shownEffort, thinkingTiersFor } from '../agent/models';
+import type { ThinkingTier } from '@beaver/agent-llm/thinkingTiers';
+import { availableModels, blindTiersFor, chooseModel, selectedModel, shownEffort, thinkingTiersFor } from '../agent/models';
 import { t } from '../i18n';
 import { Icon } from './Icon';
 
 type View = 'root' | 'model' | 'thinking';
+
+/**
+ * A row of the thinking list. A tier a Check found blind to pictures is left
+ * unticked; ticked again by hand it says so, as AlphainZ's menu does.
+ */
+export function thinkingTierLabel(tier: ThinkingTier, blindTiers: readonly ThinkingTier[]): string {
+    const name = t(EFFORT_LABELS[tier] ?? tier);
+    return blindTiers.includes(tier) ? t('{tier} · cannot read figures', { tier: name }) : name;
+}
 
 export function ModelButton({ plugin, disabled }: { plugin: AlphainOPlugin; disabled?: boolean }) {
     const [, rerender] = useState(0);
@@ -34,6 +44,7 @@ export function ModelButton({ plugin, disabled }: { plugin: AlphainOPlugin; disa
         const models = availableModels(plugin);
         const current = selectedModel(plugin);
         const tiers = thinkingTiersFor(current);
+        const blindTiers = blindTiersFor(current);
         const effort = shownEffort(plugin.prefs, current);
         const menu = new Menu();
 
@@ -79,7 +90,7 @@ export function ModelButton({ plugin, disabled }: { plugin: AlphainOPlugin; disa
             for (const tier of tiers) {
                 menu.addItem((item) =>
                     item
-                        .setTitle(t(EFFORT_LABELS[tier] ?? tier))
+                        .setTitle(thinkingTierLabel(tier, blindTiers))
                         .setChecked(effort === tier)
                         .onClick(() => plugin.prefs.set('reasoningEffort', tier)),
                 );

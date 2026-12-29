@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { groupByVendor, rowLabel } from '@beaver/agent-llm/modelChoices';
-import { availableModels, selectedModel, shownEffort, thinkingTiersFor, type ModelHost } from '../src/agent/models';
+import { availableModels, blindTiersFor, selectedModel, shownEffort, thinkingTiersFor, type ModelHost } from '../src/agent/models';
 import { installRuntime } from '../src/runtime';
 import { PrefStore, normalizeSettings, type AlphainOSettings } from '../src/settings';
+import { thinkingTierLabel } from '../src/view/ModelButton';
 import { setLanguageForTests } from './obsidianStub';
 
 let settings: AlphainOSettings;
@@ -30,11 +31,12 @@ describe('the composer’s models', () => {
         const groups = groupByVendor(availableModels(host));
         expect(groups.map((g) => g.vendor)).toEqual(['OpenCode Go', 'Zhipu (BigModel)']);
         expect(groups[0].models.map((m) => m.snapshot)).toEqual([
-            'deepseek-v4.1-flash', 'glm-5.3-flash', 'kimi-k3.1-pro', 'minimax-m3.1-flash', 'deepseek-v4-pro', 'glm-5.3',
+            'deepseek-v4.1-flash', 'glm-5.3-flash', 'glm-5.4', 'kimi-k3.1-pro', 'minimax-m4', 'minimax-m3.1-flash', 'deepseek-v4-pro', 'glm-5.3',
         ]);
         // Per model: OpenCode Go hosts text-only models beside ones that read figures.
         expect(rowLabel(groups[0].models[0])).toBe('deepseek-v4.1-flash · reads figures');
-        expect(rowLabel(groups[0].models[4])).toBe('deepseek-v4-pro');
+        const textOnly = groups[0].models.find((m) => m.snapshot === 'deepseek-v4-pro');
+        expect(textOnly && rowLabel(textOnly)).toBe('deepseek-v4-pro');
     });
 
     it('lists the Ollama models recorded on this computer, which need no key', () => {
@@ -65,5 +67,26 @@ describe('the composer’s models', () => {
         expect(shownEffort(prefs, model)).toBe('low');
         prefs.set('reasoningEffort', 'max');
         expect(shownEffort(prefs, model)).toBe('max');
+    });
+
+    it('marks a thinking tier a Check found blind to pictures, as AlphainZ’s menu does', () => {
+        // What Settings' Check stores for a model that reads pictures except at Off, with Off ticked again by hand.
+        prefs.set('customEndpoints', JSON.stringify([{
+            id: 'relay', name: 'Relay', baseUrl: 'http://127.0.0.1:9/v1', apiKey: '', authStyle: 'bearer',
+            models: [{ id: 'late-model', supportsVision: true, reasoningEffort: true, efforts: ['none', 'low', 'high'], blindTiers: ['none'] }],
+        }]));
+        const model = availableModels(host).find((m) => m.snapshot === 'late-model') ?? null;
+        expect(thinkingTiersFor(model)).toEqual(['none', 'low', 'high']);
+        expect(blindTiersFor(model)).toEqual(['none']);
+        expect(thinkingTierLabel('none', blindTiersFor(model))).toBe('Off — answer straight away · cannot read figures');
+        expect(thinkingTierLabel('low', blindTiersFor(model))).toBe('Low — brief planning');
+        setLanguageForTests('zh');
+        expect(thinkingTierLabel('none', blindTiersFor(model))).toBe('关闭——直接回答 · 看不了图');
+    });
+
+    it('marks no tier for a model no Check found blind', () => {
+        keys['opencode-go'] = 'k1';
+        expect(blindTiersFor(selectedModel(host))).toEqual([]);
+        expect(blindTiersFor(null)).toEqual([]);
     });
 });

@@ -22,8 +22,10 @@ import { LEGACY_THINKING_TIERS, THINKING_TIERS, isThinkingTier, type ThinkingTie
 
 /**
  * Context windows of the preset models, from the providers' own catalogues
- * (models.dev, as pi-ai 1.4 ships it, read 2026-10-28). GPT-6.1 Terra is newer
- * than that list and taken to match its siblings. A model missing here has no
+ * (models.dev, as pi-ai 1.4 ships it, read 2026-10-28). GPT-6.1 Terra and 6.2
+ * Sol are newer than that list and taken to match their siblings; GLM 5.4,
+ * MiniMax M4, Gemini 4 and DeepSeek's December build on OpenRouter are from
+ * their providers' own pages (read 2026-12-16). A model missing here has no
  * known window until the user gives one.
  */
 const KNOWN_CONTEXT_WINDOWS: Record<string, number> = {
@@ -33,33 +35,40 @@ const KNOWN_CONTEXT_WINDOWS: Record<string, number> = {
     'gpt-6-astra': 272_000,
     'gpt-6.1-sol': 272_000,
     'gpt-6.1-terra': 272_000,
+    'gpt-6.2-sol': 272_000,
     'gpt-4o': 128_000,
     'gpt-4o-mini': 128_000,
     'z-ai/glm-5.3-flash': 1_048_575,
     'deepseek/deepseek-v4.1-flash': 1_048_576,
+    'deepseek/deepseek-v4.1-flash-1214': 1_048_576,
     'glm-5.3-flash': 1_000_000,
+    'glm-5.4': 1_000_000,
+    'gemini-4-hydrogen': 1_048_576,
     'gemini-3.8-flash': 1_048_576,
     'gemini-3.5-flash-lite': 1_048_576,
-    'gemini-4-argon': 1_048_576,
+    'gemini-4-carbon': 1_048_576,
     // OpenCode Go (its catalogue, as pi-ai 1.5 ships it, read 2026-11-25).
     'deepseek-v4.1-flash': 1_000_000,
     'deepseek-v4-pro': 1_000_000,
     'glm-5.3': 1_000_000,
     'kimi-k3.1-pro': 1_048_576,
     'minimax-m3.1-flash': 1_000_000,
+    'minimax-m4': 1_000_000,
 };
 
 /**
  * Tiers a preset model takes beyond the four the composer used to offer.
  * GPT-6 (and 6.1) think at xhigh and max — luna and sol took both on
  * 2026-10-13, terra and 6.1 Sol on 2026-10-28. DeepSeek's scale tops out at
- * max.
+ * max, through OpenRouter as well. Gemini 4 Hydrogen and Neon take xhigh, and
+ * Gemini has no max.
  */
 function extraTiers(id: ProviderPresetId, model: string): ThinkingTier[] {
     if (id === 'openai' && /^gpt-6(\.\d+)?-/.test(model)) return ['xhigh', 'max'];
-    if (id === 'deepseek') return ['max'];
-    // OpenCode Go's models all top out at max; MiniMax M3.1 takes xhigh as well.
-    if (id === 'opencode-go') return model.startsWith('minimax-m3.1') ? ['xhigh', 'max'] : ['max'];
+    if (id === 'deepseek' || (id === 'openrouter' && model.startsWith('deepseek/'))) return ['max'];
+    // OpenCode Go's models all top out at max; MiniMax takes xhigh as well.
+    if (id === 'opencode-go') return model.startsWith('minimax-') ? ['xhigh', 'max'] : ['max'];
+    if (id === 'google' && /^(models\/)?gemini-4-(hydrogen|neon)/.test(model)) return ['xhigh'];
     return [];
 }
 
@@ -84,7 +93,8 @@ export function presetDefaultTiers(id: ProviderPresetId, model?: string): Thinki
 
 export function presetDefaultContextWindow(id: ProviderPresetId, model?: string): number | undefined {
     const chosen = model || (PROVIDER_PRESETS[id] as { defaultModel?: string }).defaultModel || '';
-    return KNOWN_CONTEXT_WINDOWS[chosen];
+    // Gemini's models.list spells its ids `models/<id>`.
+    return KNOWN_CONTEXT_WINDOWS[chosen] ?? KNOWN_CONTEXT_WINDOWS[chosen.replace(/^models\//, '')];
 }
 
 /** What applies to a model when the user sets nothing for it — the settings show these as placeholders. */
@@ -136,6 +146,17 @@ export function modelThinkingTiers(
     const chosen = presetModel(providerId, model);
     return presetModelTuning(providerId, chosen, overrides)?.efforts
         ?? presetDefaultTiers(providerId as ProviderPresetId, chosen || undefined);
+}
+
+/** Tiers at which a check found this model does not read images while it read them at others. */
+export function modelBlindTiers(
+    providerId: string,
+    model: string,
+    overrides: ProviderOverrides = readProviderOverrides(),
+): ThinkingTier[] {
+    if (isCustomProviderId(providerId)) return customModel(providerId, model)?.blindTiers ?? [];
+    if (!(providerId in PROVIDER_PRESETS)) return [];
+    return presetModelTuning(providerId, presetModel(providerId, model), overrides)?.blindTiers ?? [];
 }
 
 /** The model's context window in tokens, when the user or the preset knows it. */

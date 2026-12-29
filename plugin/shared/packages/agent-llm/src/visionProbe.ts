@@ -16,8 +16,10 @@
  * model guessed "red" and "blue" from the wording alone, which read as a yes.
  * Digits leave nothing to guess, and the endpoint's own token count is the
  * second witness: an image that was actually read is billed, so the prompt
- * comes back well above its text-only size. Thinking is turned off and the
- * answer capped, so a probe costs a few hundred tokens. It runs when the user
+ * comes back well above its text-only size. Thinking is held to the least the
+ * model takes and the answer capped, so a probe costs a few hundred tokens.
+ * Settings' Check asks every tier at once (tierCheck.ts); this single request
+ * is for callers that need only the yes or no. It runs when the user
  * presses Check — a model's ability to read images is not something to spend
  * their key on unasked — and the verdict is kept in a preference so it stands
  * across restarts until the next Check.
@@ -224,10 +226,10 @@ export interface VisionProbeTarget {
     /** A hand-added endpoint's wire, when it is not a preset's. */
     wireFormat?: WireFormat;
     /**
-     * The least thinking tier the model takes, on the Responses wire, when the
-     * caller knows it better than the saved settings do (a Settings card's
-     * draft); null means it takes none. Left out, a preset's model is read from
-     * the saved settings and a hand-added one is sent no thinking setting.
+     * The least thinking tier the model takes, when the caller knows it better
+     * than the saved settings do (a Settings card's draft); null means it takes
+     * none. Left out, a preset's model is read from the saved settings and a
+     * hand-added one is sent no thinking setting.
      */
     leastEffort?: string | null;
 }
@@ -236,18 +238,19 @@ export interface VisionProbeTarget {
  * The probe request on the wire a preset speaks.
  *
  * The question needs no thinking, and thinking is the expensive part of an
- * answer, so a model that takes an effort is given the least it accepts. An
- * endpoint that rejects the field answers 4xx, which reads as "does not see" —
- * the safe direction — and the Check result shows the message.
+ * answer, so a model that takes an effort is given the least it accepts —
+ * not "none" for everyone, which a model that cannot stop thinking refuses.
+ * An endpoint that rejects the field answers 4xx, which reads as "does not
+ * see" — the safe direction — and the Check result shows the message.
  */
 function probeRequest(target: VisionProbeTarget): { path: string; body: Record<string, unknown>; minPromptTokens: number } {
     const wire: WireFormat = target.presetId
         ? (PROVIDER_PRESETS[target.presetId] as { wireFormat: WireFormat }).wireFormat
         : (target.wireFormat ?? 'openai');
+    const least = target.leastEffort !== undefined
+        ? target.leastEffort ?? undefined
+        : target.presetId ? modelThinkingTiers(target.presetId, target.model)[0] : undefined;
     if (wire === 'openai-responses') {
-        const least = target.leastEffort !== undefined
-            ? target.leastEffort ?? undefined
-            : target.presetId ? modelThinkingTiers(target.presetId, target.model)[0] : undefined;
         return {
             path: '/responses',
             minPromptTokens: MIN_RESPONSES_PROMPT_TOKENS_WITH_IMAGE,
@@ -281,11 +284,12 @@ function probeRequest(target: VisionProbeTarget): { path: string; body: Record<s
                     { type: 'image_url', image_url: { url: PROBE_IMAGE_DATA_URL } },
                 ],
             }],
-            max_tokens: 48,
+            // Some models think a little even at "none" (Gemini spends a few
+            // dozen tokens), and an answer cut off before the number reads as
+            // blind.
+            max_tokens: least === undefined || least === 'none' ? 256 : 2048,
             stream: false,
-            // Accepted by every model DeepSeek serves (verified live,
-            // 2026-09-09).
-            reasoning_effort: 'none',
+            ...(least !== undefined ? { reasoning_effort: least } : {}),
         },
     };
 }

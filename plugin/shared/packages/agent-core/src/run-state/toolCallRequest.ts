@@ -181,8 +181,14 @@ export const TOOL_BASE_LABELS: Record<string, string> = {
     read_document: msg('Reading'),
     search_in_document: msg('Searching in document'),
     search_library_fulltext: msg('Searching your library'),
+    search_library_figures: msg('Searching figures in your library'),
+    view_attachment_image: msg('Viewing an image'),
     search_web_literature: msg('Searching the literature'),
+    lookup_paper: msg('Looking up a paper'),
+    find_citing_papers: msg('Finding papers that cite it'),
+    find_cited_papers: msg('Reading its reference list'),
     create_highlight: msg('Proposing a highlight'),
+    create_sticky_note: msg('Proposing a sticky note'),
     add_papers_to_library: msg('Adding papers to your library'),
 };
 

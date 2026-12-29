@@ -61,11 +61,11 @@ export const VENDORS: Vendor[] = [
         keyPref: 'llmKeyOpencodeGo',
         providers: [{ id: 'opencode-go' }],
         keyUrl: 'https://opencode.ai/auth',
-        summary: msg('One subscription for DeepSeek V4.1 Flash, GLM 5.3, Kimi K3.1 and more.'),
+        summary: msg('One subscription for DeepSeek V4.1 Flash, GLM 5.4, Kimi K3.1, MiniMax M4 and more.'),
         note: msg('A monthly subscription instead of a per-token bill: DeepSeek V4.1 Flash (the default), GLM 5.3 Flash, '
-            + 'Kimi K3.1 Pro, MiniMax M3.1 Flash, DeepSeek V4 Pro and GLM 5.3 behind one key, within five-hour, weekly '
-            + 'and monthly allowances. All call tools; all but the last two read figures. They always think before '
-            + 'they answer: the lightest setting is Low, or High for DeepSeek V4 Pro.'),
+            + 'GLM 5.4, Kimi K3.1 Pro, MiniMax M4, MiniMax M3.1 Flash, DeepSeek V4 Pro and GLM 5.3 behind one key, '
+            + 'within five-hour, weekly and monthly allowances. All call tools; all but the last two read figures. '
+            + 'They always think before they answer: the lightest setting is Low, or High for DeepSeek V4 Pro.'),
     },
     {
         id: 'openrouter',
@@ -83,8 +83,9 @@ export const VENDORS: Vendor[] = [
         keyPref: 'llmKeyZhipu',
         providers: [{ id: 'zhipu' }],
         keyUrl: 'https://bigmodel.cn/usercenter/proj-mgmt/apikeys',
-        summary: msg('GLM 5.3 Flash from Zhipu directly.'),
-        note: msg('GLM 5.3 Flash from Zhipu directly — 1M context, reads figures, calls tools.'),
+        summary: msg('GLM 5.3 Flash and GLM 5.4 from Zhipu directly.'),
+        note: msg('GLM 5.3 Flash (the default) and GLM 5.4 from Zhipu directly — 1M context, both read figures and '
+            + 'call tools. GLM 5.4 is the stronger model and costs about ten times as much.'),
     },
     {
         id: 'google',
@@ -92,12 +93,13 @@ export const VENDORS: Vendor[] = [
         keyPref: 'llmKeyGoogle',
         providers: [{ id: 'google' }],
         keyUrl: 'https://aistudio.google.com/apikey',
-        summary: msg('Gemini 3.8 Flash and 4 Argon; the same key runs Gemini Embedding for topic search.'),
-        note: msg('Gemini 3.8 Flash (the default; $0.75/M in · $3.75/M out until 31 Dec 2026, then double), '
-            + '3.5 Flash-Lite ($0.30/M in · $2.50/M out) and 4 Argon ($2/M in · $10/M out until 30 Nov 2026, '
-            + 'then double). All read figures, call tools and think before they answer. The same key runs '
-            + 'Gemini Embedding 2 for topic and full-text search. A key from a project without billing is '
-            + 'free but tightly limited, and Google may use what it is sent to improve its products.'),
+        summary: msg('Gemini 4 Hydrogen, 3.8 Flash and 4 Carbon; the same key runs Gemini Embedding for topic search.'),
+        note: msg('Gemini 4 Hydrogen (the default; $1.50/M in · $7.50/M out), 3.8 Flash ($0.75/M in · $3.75/M out '
+            + 'until 31 Dec 2026, then double), 3.5 Flash-Lite ($0.30/M in · $2.50/M out) and 4 Carbon ($4/M in · '
+            + '$20/M out). All read figures, call tools and think before they answer. The same key runs Gemini '
+            + 'Embedding 2 for topic and full-text search. A key from a project without billing is free but '
+            + 'tightly limited (4 Carbon is not offered free), and Google may use what it is sent to improve its '
+            + 'products.'),
     },
     {
         id: 'openai',
@@ -105,7 +107,7 @@ export const VENDORS: Vendor[] = [
         keyPref: 'llmKeyOpenai',
         providers: [{ id: 'openai' }],
         keyUrl: 'https://platform.openai.com/api-keys',
-        summary: msg('GPT-4o and GPT-4o mini.'),
+        summary: msg('GPT-6 Luna (the default) and GPT-6.2 Sol.'),
     },
 ];
 
